@@ -16,7 +16,11 @@ def extract_news(document, number, legal_name, source_url, evidence_id, retrieve
         return []
     nodes = [(block_index, pointer, node) for block_index, block in enumerate(document.json_ld)
              for pointer, node in schema_nodes(block)
-             if any(kind in ('NewsArticle','https://schema.org/NewsArticle','http://schema.org/NewsArticle') for kind in (node.get('@type') if isinstance(node.get('@type'),list) else [node.get('@type')]))]
+             if any(kind in (
+                 'NewsArticle', 'https://schema.org/NewsArticle', 'http://schema.org/NewsArticle',
+                 'Article', 'https://schema.org/Article', 'http://schema.org/Article',
+                 'BlogPosting', 'https://schema.org/BlogPosting', 'http://schema.org/BlogPosting',
+             ) for kind in (node.get('@type') if isinstance(node.get('@type'),list) else [node.get('@type')]))]
     unique = {}
     for block, pointer, node in nodes:
         unique.setdefault(canonical(node), (block, pointer, node))

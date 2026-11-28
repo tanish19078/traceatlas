@@ -90,7 +90,7 @@ def _run_batch(numbers, root, fixture_dir, workers, budget, timeout, allowed_dom
             result['candidates'] = discovery
         if (allowed_domains or discover_websites or search_websites) and not fixture_dir and result['state'] == 'available':
             from .web import enrich
-            deadline = min(started + budget, time.monotonic() + timeout)
+            deadline = min(started + budget, time.monotonic() + max(timeout, 30))
             if discover_websites or search_websites:
                 pages = enrich(result, allowed_domains or [], deadline, discover=True)
             else:

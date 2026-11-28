@@ -116,3 +116,9 @@ class NewsTests(unittest.TestCase):
             enrich(row,['example.com'],time.monotonic()+10,Session)
         self.assertIn('visible_html_news_v1',[claim['extraction_method'] for claim in row['claims']])
         self.assertEqual(row['website_research']['pages_verified'],3)
+
+    def test_article_and_blog_posting_schema_supported(self):
+        for kind in ('Article', 'https://schema.org/BlogPosting'):
+            claims = extract(page(article(**{'@type': kind})))
+            self.assertEqual(len(claims), 1)
+            self.assertEqual(claims[0]['extraction_method'], 'json_ld_news_v1')

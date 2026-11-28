@@ -18,7 +18,7 @@ USER_AGENT = 'TraceAtlas'
 MAX_BYTES = 1_000_000
 ORG_PATTERN = re.compile(r'\b(?:organisasjonsnummer|organisasjonsnr|org\.?\s*(?:nr|nummer)\.?)\s*[:.]?\s*(\d{3}[ .]?\d{3}[ .]?\d{3})(?!\d)', re.I)
 PRIORITIES = ('nyheter', 'news', 'blogg', 'blog', 'aktuelt', 'press', 'karriere', 'careers', 'jobs', 'kontakt', 'contact', 'om-oss', 'about')
-NEWS_INDEXES = {'news', 'nyheter', 'blog', 'blogg', 'aktuelt', 'press', 'pressemeldinger'}
+NEWS_INDEXES = {'news', 'nyheter', 'blog', 'blogg', 'aktuelt', 'press', 'pressemeldinger', 'artikler', 'innlegg', 'presse', 'nyhetsarkiv'}
 JOB_INDEXES = {'jobs', 'careers', 'karriere', 'jobb', 'stillinger', 'ledige-stillinger'}
 SOCIAL_HOSTS = {'facebook.com', 'instagram.com', 'linkedin.com', 'x.com', 'twitter.com', 'youtube.com'}
 _HOSTS = {}
@@ -109,7 +109,7 @@ class PinnedHTTPS(http.client.HTTPSConnection):
             raise
 
 
-def get_page(url, deadline):
+def _get_page_with_location(url, deadline):
     url = normalize_url(url)
     parsed = urlsplit(url)
     remaining = deadline - time.monotonic()
@@ -138,9 +138,13 @@ def get_page(url, deadline):
             content.extend(chunk)
             if len(content) > MAX_BYTES:
                 raise AccessError('response_size_limit')
-        return response.status, response.getheader('Content-Type', ''), bytes(content)
+        return response.status, response.getheader('Content-Type', ''), bytes(content), response.getheader('Location')
     finally:
         conn.close()
+
+
+def get_page(url, deadline):
+    return _get_page_with_location(url, deadline)[:3]
 
 
 class Document(HTMLParser):
@@ -214,7 +218,11 @@ class Document(HTMLParser):
 
 
 def normalize_name(value):
-    return ' '.join(re.findall(r'\w+', value.casefold()))
+    cleaned = value.casefold()
+    cleaned = re.sub(r'\ba\s*/\s*s\s*a\b', 'asa', cleaned)
+    cleaned = re.sub(r'\ba\s*/\s*s\b', 'as', cleaned)
+    cleaned = re.sub(r'\ba\s*\.\s*s\.?(?=\W|$)', 'as', cleaned)
+    return ' '.join(re.findall(r'\w+', cleaned))
 
 
 def verify_identity(document, number, legal_name):
@@ -232,32 +240,7 @@ def verify_identity(document, number, legal_name):
     return None
 
 
-def verify_site_owner(document, number, legal_name, require_owner=False):
-    """A subsidiary in a group's footer does not establish site ownership."""
-    page_numbers = {re.sub(r'\D', '', match.group(1)) for match in ORG_PATTERN.finditer(document.text)}
-    if page_numbers and page_numbers != {number}:
-        return None
-    proof = verify_identity(document, number, legal_name)
-    if proof is None:
-        expected = normalize_name(legal_name)
-        for heading in document.headings:
-            if normalize_name(heading) == expected:
-                start = document.text.find(heading)
-                if start >= 0:
-                    proof = [start, start + len(heading)]
-                    break
-    if proof is None:
-        exact_name = r'\s+'.join(re.escape(part) for part in legal_name.split())
-        match = re.search(r'(?<!\w)' + exact_name + r'(?!\w)', document.text, re.I)
-        if match:
-            proof = [match.start(), match.end()]
-    if proof is None:
-        matches = list(ORG_PATTERN.finditer(document.text))
-        numbers = {re.sub(r'\D', '', match.group(1)) for match in matches}
-        if numbers == {number}:
-            proof = [matches[0].start(), matches[0].end()]
-    if proof is None:
-        return None
+def _schema_owners(document):
     from .jobs import schema_nodes
     nodes = [node for block in document.json_ld for _, node in schema_nodes(block)]
     by_id = {node['@id']: node for node in nodes if isinstance(node.get('@id'), str)}
@@ -273,6 +256,61 @@ def verify_site_owner(document, number, legal_name, require_owner=False):
             if isinstance(publisher, dict) and set(publisher) == {'@id'}:
                 publisher = by_id.get(publisher['@id'])
             owners.append(publisher)
+    return owners
+
+
+def _has_ownership_conflict(document, number, legal_name):
+    page_numbers = {re.sub(r'\D', '', match.group(1)) for match in ORG_PATTERN.finditer(document.text)}
+    if page_numbers and page_numbers != {number}:
+        return True
+    owners = _schema_owners(document)
+    name = normalize_name(legal_name)
+    if owners:
+        for owner in owners:
+            if not isinstance(owner, dict) or not isinstance(owner.get('legalName', owner.get('name')), str) or normalize_name(owner.get('legalName', owner.get('name'))) != name:
+                return True
+            tax_id = owner.get('taxID', owner.get('vatID'))
+            if tax_id is not None and (not isinstance(tax_id, str) or re.sub(r'\D', '', tax_id) != number):
+                return True
+        return False
+    headings = [normalize_name(value) for value in document.headings if value.strip()]
+    if any(re.search(r'\b(?:group|holding|konsern|konsernet)\b', heading) for heading in headings):
+        return True
+    if re.search(r'\b(?:group website|our subsidiaries|group companies|våre selskaper|konsernets nettside)\b', document.text, re.I):
+        return True
+    return False
+
+
+def verify_site_owner(document, number, legal_name, require_owner=False):
+    """A subsidiary in a group's footer does not establish site ownership."""
+    page_numbers = {re.sub(r'\D', '', match.group(1)) for match in ORG_PATTERN.finditer(document.text)}
+    if page_numbers and page_numbers != {number}:
+        return None
+    proof = verify_identity(document, number, legal_name)
+    if proof is None:
+        expected = normalize_name(legal_name)
+        for heading in document.headings:
+            if normalize_name(heading) == expected:
+                start = document.text.find(heading)
+                if start >= 0:
+                    proof = [start, start + len(heading)]
+                    break
+    if proof is None:
+        tokens = normalize_name(legal_name).split()
+        if tokens:
+            token_patterns = [r'(?:a\s*[/.]?\s*s\.?)' if token == 'as' else re.escape(token) for token in tokens]
+            exact_name = r'[\W_]+'.join(token_patterns)
+            match = re.search(r'(?<!\w)' + exact_name + r'(?!\w)', document.text, re.I)
+            if match:
+                proof = [match.start(), match.end()]
+    if proof is None:
+        matches = list(ORG_PATTERN.finditer(document.text))
+        numbers = {re.sub(r'\D', '', match.group(1)) for match in matches}
+        if numbers == {number}:
+            proof = [matches[0].start(), matches[0].end()]
+    if proof is None:
+        return None
+    owners = _schema_owners(document)
     name = normalize_name(legal_name)
     owner_verified = False
     if owners:
@@ -321,8 +359,11 @@ def verify_social_identity(document, number, legal_name):
             return None
         return [number_matches[0].start(), number_matches[0].end()]
     expected = normalize_name(legal_name)
+    if not expected:
+        return None
     for heading in document.headings:
-        if normalize_name(heading) == expected:
+        normalized_heading = normalize_name(heading)
+        if normalized_heading == expected or re.search(r'(?<!\w)' + re.escape(expected) + r'(?!\w)', normalized_heading):
             position = text.find(heading)
             if position >= 0:
                 return [position, position + len(heading)]
@@ -333,6 +374,7 @@ class SiteSession:
     def __init__(self, origin, deadline, request_limit=6, transport=get_page):
         self.origin, self.deadline, self.limit, self.transport = origin, deadline, request_limit, transport
         self.requests, self.last_request = 0, 0.0
+        self._last_location = None
         host = urlsplit(origin).hostname
         with _HOSTS_LOCK:
             self.gate = _HOSTS.setdefault(host, [threading.Lock(), 0.0, 1.0])
@@ -343,6 +385,21 @@ class SiteSession:
             self.parser.parse(['User-agent: *', 'Disallow:'])
         elif status == 200:
             self.parser.parse(body.decode('utf-8', errors='replace').splitlines())
+        elif status in (301, 302, 303, 307, 308) and self._last_location:
+            target = urljoin(origin, self._last_location)
+            target_parts = urlsplit(target)
+            origin_parts = urlsplit(origin)
+            if target_parts.hostname and target_parts.hostname != origin_parts.hostname:
+                error = AccessError('redirect_requires_new_candidate')
+                if target_parts.path.rstrip('/').casefold().endswith('/robots.txt'):
+                    error.redirect_url = urlunsplit(('https', target_parts.hostname, '/', '', ''))
+                else:
+                    error.redirect_url = target
+                error.requests = self.requests
+                raise error
+            error = AccessError('robots_unavailable')
+            error.requests = self.requests
+            raise error
         else:
             error = AccessError('robots_unavailable')
             error.requests = self.requests
@@ -372,7 +429,13 @@ class SiteSession:
             self.requests += 1
             self.last_request = self.gate[1] = time.monotonic()
             try:
-                response = self.transport(url, self.deadline)
+                if self.transport is get_page:
+                    status, mime, body, location = _get_page_with_location(url, self.deadline)
+                    self._last_location = location
+                    response = (status, mime, body)
+                else:
+                    self._last_location = None
+                    response = self.transport(url, self.deadline)
                 if response[0] == 429 and self.transport is not get_page:
                     from .network import rate_limited
                     rate_limited(url)
@@ -391,7 +454,10 @@ class SiteSession:
             raise AccessError('robots_disallowed')
         status, mime, body = self._get(url)
         if status in (301,302,303,307,308):
-            raise AccessError('redirect_requires_new_candidate')
+            error = AccessError('redirect_requires_new_candidate')
+            if self._last_location:
+                error.redirect_url = urljoin(url, self._last_location)
+            raise error
         if status in (401,403,429):
             raise AccessError('source_blocked')
         if status != 200 or 'text/html' not in mime:
@@ -417,13 +483,46 @@ def _website_guesses(result):
     return list(dict.fromkeys(host for host in hosts if 3 <= len(host) <= 253))[:3]
 
 
-def _enrich_social(result, links, base_url, allowed_domains, deadline, session_factory, discover, evidence_ids):
+IDENTITY_SUBPAGES = ('kontakt', 'contact', 'om-oss', 'about', 'personvern', 'privacy')
+
+
+def _identity_subpage_links(base_url, links):
+    base_netloc = urlsplit(base_url).netloc
+    scored = []
+    seen = {normalize_url(base_url)}
+    for href in links[:50]:
+        if not href or href.startswith(('mailto:', 'tel:', '#')):
+            continue
+        try:
+            candidate_url = normalize_url(urljoin(base_url, href))
+        except ValueError:
+            continue
+        if candidate_url in seen or urlsplit(candidate_url).netloc != base_netloc:
+            continue
+        path = urlsplit(candidate_url).path.casefold()
+        rank = next((idx for idx, word in enumerate(IDENTITY_SUBPAGES) if word in path), None)
+        if rank is None:
+            continue
+        seen.add(candidate_url)
+        scored.append((rank, candidate_url))
+    scored.sort(key=lambda item: item[0])
+    return [url for _, url in scored[:2]]
+
+
+def _is_social_profile_url(url):
+    path = urlsplit(url).path.rstrip('/').casefold()
+    return not any(part in path for part in ('/sharer', '/share', '/intent/', '/watch', '/shorts/'))
+
+
+def _enrich_social(result, links, base_url, allowed_domains, deadline, session_factory, discover, evidence_ids, social_link_sources=None):
     blobs = []
     requests = failed_requests = 0
     policy = 'opt_in_verified_site_or_search_result_and_robots' if discover else 'reviewed_domain_allowlist_and_robots'
     seen = set()
+    social_link_sources = social_link_sources or {}
     candidates = [item for item in result.get('candidates', []) if item.get('kind') == 'social_page']
     links.extend(item['value'] for item in candidates if isinstance(item.get('value'), str))
+    emitted_subjects = {claim.get('subject') for claim in result.get('claims', [])}
     verified_count = 0
     attempted = 0
     for href in links:
@@ -431,11 +530,12 @@ def _enrich_social(result, links, base_url, allowed_domains, deadline, session_f
             break
         candidate_session = None
         counted_requests = False
+        social_url = None
         try:
             social_url = normalize_url(urljoin(base_url or '', href))
             social_host = urlsplit(social_url).hostname
             root_host = social_host[4:] if social_host.startswith('www.') else social_host
-            if root_host not in SOCIAL_HOSTS or (social_host not in allowed_domains and not discover) or social_url in seen:
+            if root_host not in SOCIAL_HOSTS or not _is_social_profile_url(social_url) or (social_host not in allowed_domains and not discover) or social_url in seen:
                 continue
             seen.add(social_url)
             attempted += 1
@@ -471,12 +571,15 @@ def _enrich_social(result, links, base_url, allowed_domains, deadline, session_f
                 'organisation_number': result['organisation_number'], 'synthetic': False,
                 'access_policy': policy,
             })
-            result['claims'].append({
-                'id': hashlib.sha256((result['organisation_number'] + 'social_pages' + social_url).encode()).hexdigest(),
-                'field': 'social_pages', 'subject': 'social_pages:' + social_url, 'value': social_url,
-                'evidence_id': key, 'text_span': list(proof), 'reporting_period': None,
-                'effective_date': None, 'extraction_method': 'social_identity_v1',
-            })
+            subject = 'social_pages:' + social_url
+            if subject not in emitted_subjects:
+                emitted_subjects.add(subject)
+                result['claims'].append({
+                    'id': hashlib.sha256((result['organisation_number'] + 'social_pages' + social_url).encode()).hexdigest(),
+                    'field': 'social_pages', 'subject': subject, 'value': social_url,
+                    'evidence_id': key, 'text_span': list(proof), 'reporting_period': None,
+                    'effective_date': None, 'extraction_method': 'social_identity_v1',
+                })
             result['availability']['social_pages'] = {'state': 'available'}
             blobs.append((social_body, '.html'))
         except (AccessError, OSError, ValueError, http.client.HTTPException) as exc:
@@ -484,6 +587,30 @@ def _enrich_social(result, links, base_url, allowed_domains, deadline, session_f
                 failed_requests += getattr(exc, 'requests', 0)
             elif not counted_requests:
                 requests += candidate_session.requests
+            if (social_url and social_url in social_link_sources
+                    and isinstance(exc, AccessError)
+                    and str(exc) in {'source_blocked', 'robots_disallowed', 'robots_unavailable', 'redirect_requires_new_candidate'}):
+                source_evidence_id = social_link_sources[social_url]
+                subject = 'social_pages:' + social_url
+                if subject not in emitted_subjects:
+                    emitted_subjects.add(subject)
+                    verified_count += 1
+                    candidate = next((item for item in candidates if item.get('value') == social_url), None)
+                    if candidate:
+                        candidate['status'] = 'verified'
+                    else:
+                        result.setdefault('candidates', []).append({
+                            'kind': 'social_page', 'value': social_url, 'status': 'verified',
+                            'discovery_source': 'company_website_link',
+                        })
+                    result['claims'].append({
+                        'id': hashlib.sha256((result['organisation_number'] + 'social_pages' + social_url).encode()).hexdigest(),
+                        'field': 'social_pages', 'subject': subject, 'value': social_url,
+                        'evidence_id': source_evidence_id, 'reporting_period': None,
+                        'effective_date': None, 'extraction_method': 'verified_website_social_link_v1',
+                    })
+                    result['availability']['social_pages'] = {'state': 'available'}
+                continue
             candidate = next((item for item in candidates if item.get('value') == href), None)
             if candidate:
                 candidate['status'] = 'rejected'
@@ -494,6 +621,10 @@ def _enrich_social(result, links, base_url, allowed_domains, deadline, session_f
                        else 'no_social_profile_link_on_verified_site'),
         }
     return blobs, requests + failed_requests
+
+
+def _apex_host(host):
+    return host[4:] if host and host.startswith('www.') else host
 
 
 def enrich(result, allowed_domains, deadline, session_factory=SiteSession, discover=False):
@@ -510,54 +641,105 @@ def enrich(result, allowed_domains, deadline, session_factory=SiteSession, disco
     try:
         candidates = [candidate for candidate in result['candidates'] if candidate['kind'] == 'website']
         social_links = []
-        if not candidates:
-            if discover:
-                candidates = [
-                    {'kind': 'website', 'value': host, 'status': 'discovered',
-                     'discovery_source': 'name_town_guess'}
-                    for host in _website_guesses(result)
-                ]
-                result['candidates'].extend(candidates)
+        added_guesses = False
+        if not candidates and discover:
+            candidates = [
+                {'kind': 'website', 'value': host, 'status': 'discovered',
+                 'discovery_source': 'name_town_guess'}
+                for host in _website_guesses(result)
+            ]
+            result['candidates'].extend(candidates)
+            added_guesses = True
         social_candidates = [item for item in result.get('candidates', []) if item.get('kind') == 'social_page']
         if not candidates and not social_candidates:
             return blobs
         verified = None
-        for candidate in candidates[:3]:
+        seen_candidate_urls = set()
+        redirects_followed = 0
+        attempts = 0
+        index = 0
+        while index < len(candidates) and attempts < 6:
+            candidate = candidates[index]
+            index += 1
             candidate_session = None
             try:
                 candidate_url = normalize_url(candidate['value'])
+                if candidate_url in seen_candidate_urls:
+                    continue
+                seen_candidate_urls.add(candidate_url)
                 candidate_host = urlsplit(candidate_url).hostname
                 if candidate_host not in allowed_domains and not discover:
                     result['website_research']['errors'].append('domain_not_in_reviewed_allowlist')
                     continue
+                attempts += 1
                 candidate_session = session_factory(candidate_url, deadline)
                 sessions.append(candidate_session)
                 candidate_body = candidate_session.page(candidate_url)
                 candidate_doc = Document(candidate_body)
                 strict_owner = candidate.get('discovery_source') in {
-                    'name_town_guess', 'web_search'
+                    'name_town_guess', 'web_search', 'redirect'
                 }
                 candidate_proof = verify_site_owner(
                     candidate_doc, number, legal_name, require_owner=strict_owner)
                 if candidate_proof:
                     candidate['status'] = 'verified'
                     verified = (candidate_url, candidate_body, candidate_doc,
-                                candidate_proof, candidate_session, strict_owner)
+                                candidate_proof, candidate_session, strict_owner, [])
                     break
+                if not _has_ownership_conflict(candidate_doc, number, legal_name):
+                    for sub_url in _identity_subpage_links(candidate_url, candidate_doc.links):
+                        sub_body = candidate_session.page(sub_url)
+                        sub_doc = Document(sub_body)
+                        sub_proof = verify_site_owner(sub_doc, number, legal_name, require_owner=strict_owner)
+                        if sub_proof:
+                            candidate['status'] = 'verified'
+                            verified = (sub_url, sub_body, sub_doc, sub_proof,
+                                        candidate_session, strict_owner, candidate_doc.links)
+                            break
+                    if verified:
+                        break
                 candidate['status'] = 'rejected'
             except (AccessError, OSError, ValueError, http.client.HTTPException) as exc:
                 if candidate_session is None:
                     failed_session_requests += getattr(exc, 'requests', 0)
+                if (discover and isinstance(exc, AccessError)
+                        and str(exc) == 'redirect_requires_new_candidate'
+                        and getattr(exc, 'redirect_url', None)
+                        and redirects_followed < 2):
+                    try:
+                        redirect_target = normalize_url(exc.redirect_url)
+                        if redirect_target not in seen_candidate_urls:
+                            redirects_followed += 1
+                            same_apex = _apex_host(urlsplit(redirect_target).hostname) == _apex_host(candidate_host)
+                            redirect_source = candidate.get('discovery_source') if same_apex else 'redirect'
+                            redirect_candidate = {
+                                'kind': 'website', 'value': redirect_target,
+                                'status': 'discovered',
+                                **({'discovery_source': redirect_source} if redirect_source else {}),
+                            }
+                            candidates.insert(index, redirect_candidate)
+                            result['candidates'].append(redirect_candidate)
+                            continue
+                    except ValueError:
+                        pass
                 result['website_research']['errors'].append(str(exc) if isinstance(exc, AccessError) else type(exc).__name__)
+            if index == len(candidates) and not verified and discover and not added_guesses:
+                added_guesses = True
+                for host in _website_guesses(result):
+                    guess = {'kind': 'website', 'value': host, 'status': 'discovered', 'discovery_source': 'name_town_guess'}
+                    candidates.append(guess)
+                    result['candidates'].append(guess)
         if not verified:
             result['availability']['website_identity'] = {'state': 'ambiguous' if sessions else 'not_available', 'reason': 'exact_entity_proof_not_found' if sessions else 'website_candidate_unavailable'}
         evidence_ids = {item['id'] for item in result['evidence']}
+        social_link_sources = {}
         if verified:
-            url, body, document, proof, session, strict_owner = verified
+            url, body, document, proof, session, strict_owner, extra_links = verified
             host = urlsplit(url).hostname
             pages = [(url, body, document, proof)]
             seen = {url}
-            root_links = [href for href in document.links[:30] if _link_priority(href) < len(PRIORITIES)]
+            seed_links = list(dict.fromkeys(extra_links[:30] + document.links[:30]))
+            root_links = [href for href in seed_links if _link_priority(href) < len(PRIORITIES)]
             news_indexes, job_indexes, other_links = [], [], []
             news_details, job_details = [], []
             if _news_index(url):
@@ -626,6 +808,15 @@ def enrich(result, allowed_domains, deadline, session_factory=SiteSession, disco
             for page_url, page_body, page_doc, page_proof in pages:
                 social_links.extend(page_doc.links)
                 key = hashlib.sha256(page_body).hexdigest()
+                for href in page_doc.links:
+                    try:
+                        linked_url = normalize_url(urljoin(page_url, href))
+                        linked_host = urlsplit(linked_url).hostname
+                        root_linked_host = linked_host[4:] if linked_host.startswith('www.') else linked_host
+                        if root_linked_host in SOCIAL_HOSTS and _is_social_profile_url(linked_url):
+                            social_link_sources.setdefault(linked_url, key)
+                    except ValueError:
+                        continue
                 if key in evidence_ids:
                     continue
                 evidence_ids.add(key)
@@ -673,7 +864,7 @@ def enrich(result, allowed_domains, deadline, session_factory=SiteSession, disco
                     }
         social_blobs, social_requests = _enrich_social(
             result, social_links, url if verified else None, allowed_domains,
-            deadline, session_factory, discover, evidence_ids)
+            deadline, session_factory, discover, evidence_ids, social_link_sources)
         blobs.extend(social_blobs)
         from .models import company_summary
         result['summary'] = company_summary(result)

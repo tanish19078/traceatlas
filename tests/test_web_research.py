@@ -320,5 +320,119 @@ class WebsiteIntegrationTests(unittest.TestCase):
             t.run_batch([ORG],Path(folder)/'out',fixture_dir=folder,allowed_domains=[HOST])
         enrich.assert_not_called()
 
+    def test_as_slash_variant_matches_as(self):
+        doc = w.Document(b'<h1>Synthetic AS</h1><p>Welcome to Synthetic AS</p>')
+        proof = w.verify_site_owner(doc, ORG, 'SYNTHETIC A/S')
+        self.assertIsNotNone(proof)
+
+    def test_subpage_identity_verifies_discovered_site_and_audits(self):
+        import tempfile
+        from pathlib import Path
+        from traceatlas.audit import verify
+        class SubpageSession:
+            def __init__(self, origin, deadline):
+                self.origin = origin
+                self.requests = 1
+            def page(self, url):
+                self.requests += 1
+                if 'facebook.com' in url:
+                    raise w.AccessError('source_blocked')
+                if url.endswith('/kontakt'):
+                    return b'<h1>SYNTHETIC TEST COMPANY</h1><p>Org nr 923 609 016</p><a href="https://www.facebook.com/example">FB</a>'
+                return b'<h1>Brand Home</h1><a href="/kontakt">Kontakt</a><a href="https://www.facebook.com/example">FB</a>'
+        enrich = w.enrich
+        with tempfile.TemporaryDirectory() as folder, patch.object(registry, 'fetch', return_value=fixture(hjemmeside=HOST)), patch.object(w, 'enrich', side_effect=lambda row, domains, deadline, discover=False: enrich(row, domains, deadline, SubpageSession, discover=discover)):
+            report = t.run_batch([ORG], folder, discover_websites=True)
+            self.assertEqual(report['website_pages_verified'], 1)
+            self.assertTrue(verify(folder)['passed'])
+            path = Path(folder) / 'profiles.jsonl'
+            row = __import__('json').loads(path.read_text())
+            social = next(c for c in row['claims'] if c['field'] == 'social_pages')
+            self.assertEqual(social['extraction_method'], 'verified_website_social_link_v1')
+            self.assertEqual(social['value'], 'https://www.facebook.com/example')
+            social['value'] = 'https://www.facebook.com/tampered'
+            path.write_text(__import__('json').dumps(row) + '\n')
+            self.assertFalse(verify(folder)['passed'])
+
+    def test_conflicting_homepage_does_not_check_identity_subpages(self):
+        calls = []
+        class ConflictSession(FakeSession):
+            def page(self, url):
+                calls.append(url)
+                if url.endswith('/kontakt'):
+                    return PAGE
+                return b'<h1>Other</h1><p>Org nr 974 760 673</p><a href="/kontakt">Kontakt</a>'
+        row = result()
+        self.assertEqual(w.enrich(row, [HOST], time.monotonic() + 10, ConflictSession), [])
+        self.assertEqual(calls, [URL])
+
+    def test_redirect_handoff_verifies_target_host(self):
+        class RedirectSession:
+            def __init__(self, origin, deadline):
+                self.origin = origin
+                self.requests = 1
+                if 'old.example.com' in origin:
+                    err = w.AccessError('redirect_requires_new_candidate')
+                    err.redirect_url = 'https://new.example.com/'
+                    err.requests = 1
+                    raise err
+            def page(self, url):
+                self.requests += 1
+                return PAGE
+        with patch.object(registry, 'fetch', return_value=fixture(hjemmeside='old.example.com')):
+            row = t.research(ORG)[0]
+        blobs = w.enrich(row, [], time.monotonic() + 10, RedirectSession, discover=True)
+        self.assertEqual(len(blobs), 1)
+        self.assertEqual(row['availability']['website_identity']['state'], 'available')
+        self.assertEqual(row['website_research']['pages_verified'], 1)
+
+    def test_robots_redirect_preserves_target_path_unless_robots_txt(self):
+        def transport_path(url, deadline):
+            return (301, 'text/html', b'', 'https://group.example.com/companies/target-as/')
+        with patch.object(w, '_get_page_with_location', side_effect=transport_path):
+            with self.assertRaises(w.AccessError) as ctx:
+                w.SiteSession('https://old.example.com/', time.monotonic() + 10)
+            self.assertEqual(ctx.exception.redirect_url, 'https://group.example.com/companies/target-as/')
+
+        def transport_robots(url, deadline):
+            return (301, 'text/plain', b'', 'https://new.example.com/robots.txt')
+        with patch.object(w, '_get_page_with_location', side_effect=transport_robots):
+            with self.assertRaises(w.AccessError) as ctx:
+                w.SiteSession('https://old.example.com/', time.monotonic() + 10)
+            self.assertEqual(ctx.exception.redirect_url, 'https://new.example.com/')
+
+    def test_same_apex_redirect_preserves_registry_provenance(self):
+        class ApexRedirectSession:
+            def __init__(self, origin, deadline):
+                self.origin = origin
+                self.requests = 1
+                if origin.startswith('https://www.example.com'):
+                    err = w.AccessError('redirect_requires_new_candidate')
+                    err.redirect_url = 'https://example.com/'
+                    err.requests = 1
+                    raise err
+            def page(self, url):
+                self.requests += 1
+                return b'<h1>SYNTHETIC TEST COMPANY</h1><p>Welcome</p>'
+        with patch.object(registry, 'fetch', return_value=fixture(hjemmeside='www.example.com')):
+            row = t.research(ORG)[0]
+        blobs = w.enrich(row, [], time.monotonic() + 10, ApexRedirectSession, discover=True)
+        self.assertEqual(len(blobs), 1)
+        self.assertEqual(row['availability']['website_identity']['state'], 'available')
+
+        class CrossHostRedirectSession(ApexRedirectSession):
+            def __init__(self, origin, deadline):
+                self.origin = origin
+                self.requests = 1
+                if origin.startswith('https://www.example.com'):
+                    err = w.AccessError('redirect_requires_new_candidate')
+                    err.redirect_url = 'https://other.example.com/'
+                    err.requests = 1
+                    raise err
+        with patch.object(registry, 'fetch', return_value=fixture(hjemmeside='www.example.com')):
+            cross_row = t.research(ORG)[0]
+        self.assertEqual(w.enrich(cross_row, [], time.monotonic() + 10, CrossHostRedirectSession, discover=True), [])
+        self.assertEqual(cross_row['availability']['website_identity']['state'], 'ambiguous')
+
 if __name__ == '__main__':
     unittest.main()

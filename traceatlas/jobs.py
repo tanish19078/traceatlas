@@ -6,7 +6,13 @@ from .models import canonical
 
 
 def normalized_name(value):
-    return ' '.join(re.findall(r'\w+', value.casefold())) if isinstance(value, str) else ''
+    if not isinstance(value, str):
+        return ''
+    cleaned = value.casefold()
+    cleaned = re.sub(r'\ba\s*/\s*s\s*a\b', 'asa', cleaned)
+    cleaned = re.sub(r'\ba\s*/\s*s\b', 'as', cleaned)
+    cleaned = re.sub(r'\ba\s*\.\s*s\.?(?=\W|$)', 'as', cleaned)
+    return ' '.join(re.findall(r'\w+', cleaned))
 
 
 def schema_nodes(value, pointer='', depth=0):

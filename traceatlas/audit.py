@@ -141,6 +141,19 @@ def validate_result(result, root, historical=False):
                 supported = extract_jobs(document, result['organisation_number'], legal_name, item['source_url'], key, item['retrieved_at'], legacy=claim['extraction_method'] == 'json_ld_job_v1')
                 require(claim in supported, 'unsupported structured job posting')
                 value = claim['value']
+            elif claim['extraction_method'] == 'verified_website_social_link_v1':
+                require(item['source_class'] == 'verified_company_website', 'social link requires verified company website')
+                require(claim['field'] == 'social_pages' and claim['subject'] == 'social_pages:' + str(claim['value']), 'wrong website social claim')
+                from urllib.parse import urljoin
+                linked = set()
+                for href in document.links:
+                    try:
+                        linked.add(normalize_url(urljoin(item['source_url'], href)))
+                    except ValueError:
+                        continue
+                require(isinstance(claim['value'], str) and normalize_url(claim['value']) == claim['value'] and claim['value'] in linked, 'social link not found on verified site')
+                require(claim['id'] == digest((result['organisation_number'] + 'social_pages' + claim['value']).encode()), 'wrong website social claim id')
+                value = claim['value']
             else:
                 require(claim['field'] in ('website_identity', 'company_page'), 'unknown website field')
                 require(claim['subject'] == claim['field'] + ':' + item['source_url'], 'wrong website subject')
