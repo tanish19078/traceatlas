@@ -61,7 +61,7 @@ def extract_jobs(document, number, legal_name, source_url, evidence_id, retrieve
         posting = postings[0]
         target = posting.get('url', posting.get('@id'))
         try:
-            if normalize_url(target) != normalize_url(source_url):
+            if normalize_url(target).rstrip('/') != normalize_url(source_url).rstrip('/'):
                 return []
         except ValueError:
             return []

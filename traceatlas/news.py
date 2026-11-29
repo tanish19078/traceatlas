@@ -35,7 +35,7 @@ def extract_news(document, number, legal_name, source_url, evidence_id, retrieve
     if target is None or node.get('datePublished') is None:
         return fallback()
     try:
-        if normalize_url(target) != normalize_url(source_url):
+        if normalize_url(target).rstrip('/') != normalize_url(source_url).rstrip('/'):
             return []
         posted = parsed_date(node.get('datePublished'))
         if posted > parsed_date(retrieved_at):

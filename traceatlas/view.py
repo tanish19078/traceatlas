@@ -529,6 +529,8 @@ def _locator(claim):
         return f"JSON-LD block {claim['json_ld_block']} · Pointer: {pointer}"
     if claim.get('extraction_method') == 'company_meta_description_v1':
         return 'HTML meta description'
+    if claim.get('extraction_method') == 'verified_website_social_link_v1':
+        return 'Verified website link'
     if claim.get('json_pointer') is not None:
         return 'JSON pointer: ' + str(claim['json_pointer'])
     if 'json_pointer' in claim:
@@ -598,6 +600,32 @@ def _fact_value(claim):
             f'<blockquote>{passage}</blockquote>'
             '<p>Reported by the linked source. Liability and court outcome are not inferred.</p>'
         )
+    if claim['field'] == 'social_pages' and isinstance(value, str):
+        from .web import SOCIAL_HOSTS, normalize_url
+        try:
+            normalized = normalize_url(value)
+            host = urlsplit(normalized).hostname or ''
+            root_host = host[4:] if host.startswith('www.') else host
+            if normalized == value and root_host in SOCIAL_HOSTS:
+                escaped = html.escape(value, quote=True)
+                return f'<a href="{escaped}" target="_blank" rel="noopener noreferrer">{html.escape(value)}</a>'
+        except ValueError:
+            pass
+    if claim['field'] == 'leadership' and isinstance(value, dict) and value.get('name'):
+        name = html.escape(str(value['name']))
+        role = html.escape(str(value.get('role') or 'Role unreported'))
+        return f'<strong>{name}</strong><p>{role}</p>'
+    if claim['field'] == 'locations' and isinstance(value, dict) and value.get('name'):
+        name = html.escape(str(value['name']))
+        org = html.escape(str(value.get('organisation_number') or ''))
+        addr = value.get('address') if isinstance(value.get('address'), dict) else {}
+        street = ' '.join(addr.get('adresse')) if isinstance(addr.get('adresse'), list) else addr.get('adresse')
+        addr_line = ', '.join(
+            str(part).strip() for part in (street, addr.get('postnummer'), addr.get('poststed'))
+            if isinstance(part, str) and part.strip()
+        )
+        details = ' · '.join(part for part in (org, addr_line) if part)
+        return f'<strong>{name}</strong>' + (f'<p>{html.escape(details)}</p>' if details else '')
     return html.escape(canonical(value))
 
 

@@ -9,14 +9,18 @@ import socket
 import ssl
 import threading
 import time
+import zlib
 from datetime import datetime, timezone
 from html.parser import HTMLParser
-from urllib.parse import parse_qs, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qs, parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
 
 USER_AGENT = 'TraceAtlas'
 MAX_BYTES = 1_000_000
-ORG_PATTERN = re.compile(r'\b(?:organisasjonsnummer|organisasjonsnr|org\.?\s*(?:nr|nummer)\.?)\s*[:.]?\s*(\d{3}[ .]?\d{3}[ .]?\d{3})(?!\d)', re.I)
+ORG_PATTERN = re.compile(
+    r'\b(?:(?:organisasjonsnummer|organisasjonsnr|org\.?\s*(?:nr|nummer)\.?)\s*[:.]?\s*(?:NO\s*)?|NO\s+(?=\d{3}[ .]?\d{3}[ .]?\d{3}(?!\d)\s*MVA\b))(\d{3}[ .]?\d{3}[ .]?\d{3})(?!\d)',
+    re.I,
+)
 PRIORITIES = ('nyheter', 'news', 'blogg', 'blog', 'aktuelt', 'press', 'karriere', 'careers', 'jobs', 'kontakt', 'contact', 'om-oss', 'about')
 NEWS_INDEXES = {'news', 'nyheter', 'blog', 'blogg', 'aktuelt', 'press', 'pressemeldinger', 'artikler', 'innlegg', 'presse', 'nyhetsarkiv'}
 JOB_INDEXES = {'jobs', 'careers', 'karriere', 'jobb', 'stillinger', 'ledige-stillinger'}
@@ -98,15 +102,21 @@ class PinnedHTTPS(http.client.HTTPSConnection):
     """Connect to the checked DNS answer while preserving TLS hostname checks."""
     def connect(self):
         addresses = public_addresses(self.host)
-        family, kind, protocol, _, address = addresses[0]
-        raw = socket.socket(family, kind, protocol)
-        try:
-            raw.settimeout(self.timeout)
-            raw.connect(address)
-            self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
-        except BaseException:
-            raw.close()
-            raise
+        last_error = None
+        for family, kind, protocol, _, address in addresses:
+            raw = socket.socket(family, kind, protocol)
+            try:
+                raw.settimeout(self.timeout)
+                raw.connect(address)
+                self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+                return
+            except OSError as exc:
+                raw.close()
+                last_error = exc
+            except BaseException:
+                raw.close()
+                raise
+        raise last_error
 
 
 def _get_page_with_location(url, deadline):
@@ -120,7 +130,12 @@ def _get_page_with_location(url, deadline):
     conn = PinnedHTTPS(parsed.hostname, timeout=min(8, remaining), context=context)
     try:
         path = parsed.path + ('?' + parsed.query if parsed.query else '')
-        conn.request('GET', path, headers={'User-Agent': USER_AGENT + '/0.6 (+https://github.com/tanish19078/traceatlas)', 'Accept': 'text/html,text/plain', 'Accept-Encoding': 'identity'})
+        conn.request('GET', path, headers={
+            'User-Agent': USER_AGENT + '/0.6 (+https://github.com/tanish19078/traceatlas)',
+            'Accept': 'text/html,text/plain',
+            'Accept-Encoding': 'gzip, identity',
+            'Connection': 'close',
+        })
         response = conn.getresponse()
         if response.status == 429:
             from .network import rate_limited
@@ -138,7 +153,21 @@ def _get_page_with_location(url, deadline):
             content.extend(chunk)
             if len(content) > MAX_BYTES:
                 raise AccessError('response_size_limit')
-        return response.status, response.getheader('Content-Type', ''), bytes(content), response.getheader('Location')
+        raw_bytes = bytes(content)
+        encoding = (response.getheader('Content-Encoding') or '').strip().casefold()
+        if encoding == 'gzip' and raw_bytes:
+            decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            try:
+                decoded = decompressor.decompress(raw_bytes, MAX_BYTES + 1)
+                if len(decoded) > MAX_BYTES or decompressor.unconsumed_tail:
+                    raise AccessError('response_size_limit')
+                tail = decompressor.flush()
+                if len(decoded) + len(tail) > MAX_BYTES:
+                    raise AccessError('response_size_limit')
+                raw_bytes = decoded + tail
+            except zlib.error as exc:
+                raise AccessError('html_unavailable') from exc
+        return response.status, response.getheader('Content-Type', ''), raw_bytes, response.getheader('Location')
     finally:
         conn.close()
 
@@ -509,6 +538,20 @@ def _identity_subpage_links(base_url, links):
     return [url for _, url in scored[:2]]
 
 
+_TRACKING_PARAMS = {'fbclid', 'gclid', 'ref', 'igsh', 'igshid', 'si'}
+
+
+def normalize_social_url(value):
+    url = normalize_url(value)
+    parsed = urlsplit(url)
+    path = parsed.path.rstrip('/') or '/'
+    query_items = [
+        (k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+        if not k.casefold().startswith('utm_') and k.casefold() not in _TRACKING_PARAMS
+    ]
+    return urlunsplit(('https', parsed.hostname, path, urlencode(query_items), ''))
+
+
 def _is_social_profile_url(url):
     path = urlsplit(url).path.rstrip('/').casefold()
     return not any(part in path for part in ('/sharer', '/share', '/intent/', '/watch', '/shorts/'))
@@ -532,7 +575,7 @@ def _enrich_social(result, links, base_url, allowed_domains, deadline, session_f
         counted_requests = False
         social_url = None
         try:
-            social_url = normalize_url(urljoin(base_url or '', href))
+            social_url = normalize_social_url(urljoin(base_url or '', href))
             social_host = urlsplit(social_url).hostname
             root_host = social_host[4:] if social_host.startswith('www.') else social_host
             if root_host not in SOCIAL_HOSTS or not _is_social_profile_url(social_url) or (social_host not in allowed_domains and not discover) or social_url in seen:
@@ -810,7 +853,7 @@ def enrich(result, allowed_domains, deadline, session_factory=SiteSession, disco
                 key = hashlib.sha256(page_body).hexdigest()
                 for href in page_doc.links:
                     try:
-                        linked_url = normalize_url(urljoin(page_url, href))
+                        linked_url = normalize_social_url(urljoin(page_url, href))
                         linked_host = urlsplit(linked_url).hostname
                         root_linked_host = linked_host[4:] if linked_host.startswith('www.') else linked_host
                         if root_linked_host in SOCIAL_HOSTS and _is_social_profile_url(linked_url):

@@ -434,5 +434,79 @@ class WebsiteIntegrationTests(unittest.TestCase):
         self.assertEqual(w.enrich(cross_row, [], time.monotonic() + 10, CrossHostRedirectSession, discover=True), [])
         self.assertEqual(cross_row['availability']['website_identity']['state'], 'ambiguous')
 
+    def test_pinned_https_fails_over_across_public_addresses(self):
+        addrs = [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, '', ('2001:db8::1', 443, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', 443)),
+        ]
+        first_sock, second_sock, context = MagicMock(), MagicMock(), MagicMock()
+        first_sock.connect.side_effect = TimeoutError('v6 unreachable')
+        conn = w.PinnedHTTPS(HOST, timeout=2, context=context)
+        with patch.object(w, 'public_addresses', return_value=addrs), patch.object(socket, 'socket', side_effect=[first_sock, second_sock]):
+            conn.connect()
+        first_sock.close.assert_called_once()
+        second_sock.connect.assert_called_once_with(('93.184.216.34', 443))
+        context.wrap_socket.assert_called_once_with(second_sock, server_hostname=HOST)
+
+    def test_get_page_supports_gzip_and_rejects_gzip_bomb(self):
+        import gzip
+        payload = b'<html><body>SYNTHETIC TEST COMPANY</body></html>'
+        compressed = gzip.compress(payload)
+        bomb = gzip.compress(b'A' * (w.MAX_BYTES + 100))
+
+        def fake_conn(compressed_bytes):
+            resp = MagicMock()
+            resp.status = 200
+            resp.getheader.side_effect = lambda name, default=None: 'gzip' if name == 'Content-Encoding' else 'text/html' if name == 'Content-Type' else default
+            resp.read1.side_effect = [compressed_bytes, b'']
+            conn = MagicMock()
+            conn.getresponse.return_value = resp
+            conn.sock = MagicMock()
+            return conn
+
+        with patch.object(w, 'PinnedHTTPS', return_value=fake_conn(compressed)):
+            status, ct, body, loc = w._get_page_with_location(URL, time.monotonic() + 10)
+        self.assertEqual((status, body), (200, payload))
+
+        with patch.object(w, 'PinnedHTTPS', return_value=fake_conn(bomb)), self.assertRaisesRegex(w.AccessError, 'response_size_limit'):
+            w._get_page_with_location(URL, time.monotonic() + 10)
+
+    def test_org_pattern_supports_norwegian_mva_format(self):
+        for body in [
+            b'<p>SYNTHETIC TEST COMPANY Org.nr: NO 923 609 016 MVA</p>',
+            b'<p>NO 923 609 016 MVA</p>',
+        ]:
+            self.assertIsNotNone(w.verify_site_owner(w.Document(body), ORG, 'SYNTHETIC TEST COMPANY', require_owner=True))
+        bare = b'<p>Order NO 923 609 016</p>'
+        self.assertIsNone(w.verify_site_owner(w.Document(bare), ORG, 'SYNTHETIC TEST COMPANY', require_owner=True))
+
+    def test_social_links_deduplicate_and_render_verified_locator(self):
+        import tempfile
+        from pathlib import Path
+        from traceatlas.audit import verify
+        class DupSocialSession:
+            def __init__(self, origin, deadline):
+                self.requests = 1
+            def page(self, url):
+                self.requests += 1
+                if 'facebook.com' in url:
+                    raise w.AccessError('source_blocked')
+                return (
+                    f'<h1>SYNTHETIC TEST COMPANY</h1><p>Org nr {ORG}</p>'
+                    '<a href="https://www.facebook.com/example/">FB1</a>'
+                    '<a href="https://www.facebook.com/example?fbclid=123">FB2</a>'
+                ).encode()
+        enrich = w.enrich
+        with tempfile.TemporaryDirectory() as folder, patch.object(registry, 'fetch', return_value=fixture(hjemmeside=HOST)), patch.object(w, 'enrich', side_effect=lambda row, domains, deadline, discover=False: enrich(row, domains, deadline, DupSocialSession, discover=discover)):
+            t.run_batch([ORG], folder, discover_websites=True)
+            self.assertTrue(verify(folder)['passed'])
+            row = __import__('json').loads((Path(folder) / 'profiles.jsonl').read_text())
+            socials = [c for c in row['claims'] if c['field'] == 'social_pages']
+            self.assertEqual(len(socials), 1)
+            self.assertEqual(socials[0]['value'], 'https://www.facebook.com/example')
+            html_page = (Path(folder) / 'index.html').read_text(encoding='utf-8')
+            self.assertIn('Verified website link', html_page)
+            self.assertNotIn('Text span: missing', html_page)
+
 if __name__ == '__main__':
     unittest.main()

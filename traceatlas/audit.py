@@ -142,16 +142,17 @@ def validate_result(result, root, historical=False):
                 require(claim in supported, 'unsupported structured job posting')
                 value = claim['value']
             elif claim['extraction_method'] == 'verified_website_social_link_v1':
+                from .web import normalize_social_url
                 require(item['source_class'] == 'verified_company_website', 'social link requires verified company website')
                 require(claim['field'] == 'social_pages' and claim['subject'] == 'social_pages:' + str(claim['value']), 'wrong website social claim')
                 from urllib.parse import urljoin
                 linked = set()
                 for href in document.links:
                     try:
-                        linked.add(normalize_url(urljoin(item['source_url'], href)))
+                        linked.add(normalize_social_url(urljoin(item['source_url'], href)))
                     except ValueError:
                         continue
-                require(isinstance(claim['value'], str) and normalize_url(claim['value']) == claim['value'] and claim['value'] in linked, 'social link not found on verified site')
+                require(isinstance(claim['value'], str) and normalize_social_url(claim['value']) == claim['value'] and claim['value'] in linked, 'social link not found on verified site')
                 require(claim['id'] == digest((result['organisation_number'] + 'social_pages' + claim['value']).encode()), 'wrong website social claim id')
                 value = claim['value']
             else:
