@@ -1,33 +1,38 @@
-# Minimal output contract
+# Output Contract
 
-Emit one JSON object per input organisation number.
+TraceAtlas emits one JSON object per researched entity in `envelopes.jsonl` (and
+its native auditable representation in `profiles.jsonl`).
 
 ```json
 {
-  "organisation_number": "123456789",
+  "entity_id": "domain:stripe.com",
+  "organisation_number": "domain:stripe.com",
   "run": {
-    "run_id": "2026-08-24-a",
-    "started_at": "2026-08-24T06:00:00Z",
-    "completed_at": "2026-08-24T06:00:08Z",
+    "run_id": "traceatlas-a1b2c3d4",
+    "started_at": "2026-12-20T06:00:00+00:00",
+    "completed_at": "2026-12-20T06:00:08+00:00",
     "terminal_status": "completed"
   },
   "claims": [
     {
       "field": "official_website",
-      "value": "https://example.no/",
+      "value": "https://stripe.com/",
       "availability": "available",
-      "confidence": 0.99,
-      "evidence_ids": ["ev-1"]
+      "confidence": 0.85,
+      "evidence_ids": ["ev-1"],
+      "evidence_quote": "Stripe — Financial infrastructure to grow your revenue",
+      "text_span": [0, 54]
     }
   ],
   "evidence": [
     {
       "id": "ev-1",
-      "source_url": "https://example.no/",
+      "source_url": "https://stripe.com/",
       "source_class": "company_owned",
-      "retrieved_at": "2026-08-24T06:00:04Z",
+      "retrieved_at": "2026-12-20T06:00:04+00:00",
       "content_sha256": "...",
-      "claim_span": "Example AS, organisation number 123 456 789"
+      "snapshot_path": "snapshots/....html",
+      "claim_span": "Stripe — Financial infrastructure to grow your revenue"
     }
   ],
   "changes": [],
@@ -35,15 +40,28 @@ Emit one JSON object per input organisation number.
   "operations": {
     "requests": 4,
     "runtime_ms": 8120,
-    "third_party_cost_usd": 0
+    "llm_tokens": 1850,
+    "third_party_cost_usd": 0.0012
   }
 }
 ```
 
-Allowed availability states are `available`, `not_available`, `blocked`,
-`not_applicable`, `ambiguous` and `failed`. A checked source that has zero jobs
-or zero locations is different from a source that was not checked.
+## Availability States
 
-This file mirrors Builderr's supplied minimal `OUTPUT_CONTRACT.md`. TraceAtlas
-adds native locator, availability, refresh and source-mode fields while retaining
-all required keys above.
+Allowed availability states are `available`, `not_available`, `blocked`,
+`not_applicable`, `ambiguous`, and `failed`. A checked source with zero jobs,
+filings, or locations is distinguished from a source that was not checked.
+
+## Verification Locators
+
+- Structured registry JSON records (`official_registry`, `gleif_registry`,
+  `sec_edgar`, `sec_edgar_facts`, `uk_companies_house`, `wikidata_entity`) carry
+  an exact RFC 6901 `json_pointer`.
+- Deterministic HTML extractions carry a `text_span` or `json_ld_block` +
+  `json_pointer`.
+- LLM-assisted extractions (`llm_verified_span_v1`) carry exact character
+  offsets (`text_span`) and a verbatim `evidence_quote` anchored in the archived
+  HTML or PDF snapshot (with `page_number` for PDFs).
+
+Every published claim can be re-verified offline with zero network or LLM calls
+via `python -O -m traceatlas.audit <run-dir>`.

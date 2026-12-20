@@ -1,4 +1,4 @@
-"""Adapter for the organizer's OUTPUT_CONTRACT.md, separate from native profiles."""
+"""Structured interchange envelope exporter and validator."""
 import copy
 import json
 import math
@@ -18,6 +18,8 @@ def _resolve_pointer(value, pointer):
 
 def _claim_excerpt(claim, evidence, body):
     try:
+        if isinstance(claim.get('evidence_quote'), str) and claim['evidence_quote']:
+            return claim['evidence_quote'][:2048]
         if evidence['snapshot_path'].endswith('.json') and isinstance(claim.get('json_pointer'), str):
             return canonical(_resolve_pointer(json.loads(body), claim['json_pointer']))[:2048]
         if 'json_ld_block' in claim:
@@ -89,27 +91,40 @@ def adapt(result, root, run_id, started_at, completed_at, resumed=False):
     claims = []
     for native in result['claims']:
         claim = copy.deepcopy(native)
+        native_cls = refs[claim['evidence_id']]['native_source_class']
+        default_conf = (
+            1.0 if native_cls in ('official_registry', 'gleif_registry', 'sec_edgar', 'sec_edgar_facts', 'uk_companies_house')
+            else float(claim['confidence']) if isinstance(claim.get('confidence'), (int, float))
+            else 0.9
+        )
         claim.update(availability='available', evidence_ids=[claim['evidence_id']],
-                     confidence=1.0 if refs[claim['evidence_id']]['native_source_class'] == 'official_registry' else 0.9,
+                     confidence=default_conf,
                      confidence_basis='deterministic_source_support_policy_not_calibrated_probability')
         if claim['field'] == 'website_identity':
             claim['field'] = 'official_website'
             claim['supporting_identity_passage'] = claim['value']
-            claim['value'] = refs[claim['evidence_id']]['source_url']
+            claim['value'] = (
+                claim['value']
+                if isinstance(claim['value'], str) and claim['value'].startswith('https://')
+                else refs[claim['evidence_id']]['source_url']
+            )
         claims.append(claim)
     published = {claim['field'] for claim in claims}
     for field, status in result['availability'].items():
         if status['state'] != 'available' and field not in published:
             claims.append({'field': field, 'value': None, 'availability': status['state'],
                            'confidence': 0.0, 'evidence_ids': [], 'reason': status.get('reason', '')})
-    operations = copy.deepcopy(result.get('operations', {'requests': 0, 'runtime_ms': 0, 'third_party_cost_usd': 0}))
+    operations = copy.deepcopy(result.get('operations', {'requests': 0, 'runtime_ms': 0, 'llm_tokens': 0, 'third_party_cost_usd': 0}))
+    operations.setdefault('llm_tokens', 0)
     if resumed:
-        operations = {'requests': 0, 'runtime_ms': 0, 'third_party_cost_usd': 0}
+        operations = {'requests': 0, 'runtime_ms': 0, 'llm_tokens': 0, 'third_party_cost_usd': 0}
     run = {'run_id': run_id, 'started_at': started_at, 'completed_at': completed_at,
            'terminal_status': 'failed' if result['state'] == 'failed' else 'completed'}
     if resumed:
         run['reused_evidence_as_of'] = result['refresh']['checked_at']
-    row = {'organisation_number': result['organisation_number'], 'run': run,
+    entity_id = result.get('entity_id', result['organisation_number'])
+    row = {'entity_id': entity_id,
+           'organisation_number': result['organisation_number'], 'run': run,
            'state': result['state'], 'legal_identity': result['legal_identity'],
            'claims': claims, 'evidence': evidence, 'changes': result['refresh']['changes'],
            'errors': result['errors'], 'operations': operations,
@@ -133,7 +148,8 @@ def validate(rows, numbers):
         errors.append('input/output count mismatch')
     for index, row in enumerate(rows):
         try:
-            require(index < len(numbers) and row['organisation_number'] == numbers[index], 'wrong input order or identity')
+            row_id = row.get('entity_id', row.get('organisation_number'))
+            require(index < len(numbers) and (row_id == numbers[index] or row.get('organisation_number') == numbers[index]), 'wrong input order or identity')
             run = row['run']
             require(isinstance(run['run_id'], str) and run['run_id'], 'missing run id')
             stamps = [datetime.fromisoformat(run[key]) for key in ('started_at', 'completed_at')]

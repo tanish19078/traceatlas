@@ -16,12 +16,12 @@ class Store:
         ''')
 
     def save(self, result, body):
-        org = result['organisation_number']
+        org = result.get('entity_id', result['organisation_number'])
         prior_row = self.db.execute('SELECT envelope FROM latest WHERE org=?', (org,)).fetchone()
         prior = json.loads(prior_row[0]) if prior_row else None
         snapshots = body if isinstance(body, list) else [(body, '.json')] if body is not None else []
         for content, suffix in snapshots:
-            if suffix not in ('.json', '.html'):
+            if suffix not in ('.json', '.html', '.pdf'):
                 raise ValueError('invalid_snapshot_type')
             key = digest(content)
             path = self.root / 'snapshots' / (key + suffix)

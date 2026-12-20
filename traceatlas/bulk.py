@@ -1,4 +1,4 @@
-"""Stream evaluator-supplied Brreg CSV/JSONL without a live fallback."""
+"""Stream offline registry CSV/JSONL snapshots without a live fallback."""
 import csv
 import gzip
 import hashlib
@@ -83,11 +83,17 @@ class BulkRegistry:
                     encoding = 'csv'
                     delimiter = ';' if sample.count(';') > sample.count(',') else ','
                     reader = csv.DictReader(stream, delimiter=delimiter)
-                    if not reader.fieldnames or 'organisasjonsnummer' not in reader.fieldnames or len(set(reader.fieldnames)) != len(reader.fieldnames):
+                    id_col = None
+                    if reader.fieldnames and len(set(reader.fieldnames)) == len(reader.fieldnames):
+                        for candidate in ('organisasjonsnummer', 'entity_id', 'domain', 'name'):
+                            if candidate in reader.fieldnames:
+                                id_col = candidate
+                                break
+                    if not id_col:
                         raise ValueError('invalid_bulk_header')
                     rows = reader
                 for record in rows:
-                    number = record.get('organisasjonsnummer')
+                    number = record.get('organisasjonsnummer') or record.get('entity_id') or record.get('domain') or record.get('name')
                     if number not in wanted:
                         continue
                     if number in self.rows:

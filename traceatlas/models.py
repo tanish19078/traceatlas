@@ -5,7 +5,7 @@ import os
 import tempfile
 from datetime import date, datetime, timezone
 from pathlib import Path
-VERSION = '0.6.0'
+VERSION = '0.7.0'
 BASE = 'https://data.brreg.no/enhetsregisteret/api/enheter/'
 STATES = {'available', 'not_available', 'blocked', 'not_applicable', 'ambiguous', 'failed'}
 FIELDS = {
@@ -15,8 +15,11 @@ FIELDS = {
     'business_activity': 'aktivitet', 'bankrupt': 'konkurs',
     'in_liquidation': 'underAvvikling',
 }
-EXTERNAL = ['website_identity', 'company_description', 'social_pages', 'leadership',
-            'locations', 'financials', 'jobs', 'news', 'legal_cases']
+EXTERNAL = ['website_identity', 'company_description', 'products_services',
+            'founded_at', 'headquarters', 'identifiers', 'social_pages',
+            'leadership', 'locations', 'financials', 'funding', 'investors',
+            'jobs', 'news', 'legal_cases', 'parent_company', 'subsidiaries',
+            'employee_estimate']
 
 
 def now():
@@ -54,8 +57,10 @@ def atomic_write(path, content):
 
 
 
-def envelope(number, state='failed', message=None):
-    return {'schema_version': '0.1', 'organisation_number': number,
+def envelope(number, state='failed', message=None, query=None, organisation_number=None):
+    org_value = number if organisation_number is None else organisation_number
+    return {'schema_version': '0.2', 'entity_id': number, 'organisation_number': org_value,
+            'query': query,
             'state': state, 'legal_identity': {}, 'claims': [], 'evidence': [],
             'availability': {}, 'candidates': [], 'errors': [message] if message else [],
             'refresh': {'checked_at': now(), 'changes': []},
@@ -75,11 +80,60 @@ def company_summary(result):
     website_description = claims.get('company_description')
     if isinstance(website_description, str) and website_description.strip():
         parts.append('Company website: ' + website_description.strip())
+    products = claims.get('products_services')
+    if isinstance(products, list):
+        products = ', '.join(str(p).strip() for p in products[:5] if str(p).strip())
+    if isinstance(products, str) and products.strip():
+        parts.append('Products & services: ' + products.strip())
+    founded = claims.get('founded_at')
+    if isinstance(founded, str) and founded.strip():
+        parts.append('Founded: ' + founded.strip())
+    hq = claims.get('headquarters')
+    if isinstance(hq, dict):
+        hq = ', '.join(str(hq[k]).strip() for k in ('city', 'region', 'stateOrCountry', 'locality', 'country') if hq.get(k))
+    if isinstance(hq, str) and hq.strip():
+        parts.append('Headquarters: ' + hq.strip())
     industry = claims.get('industry')
     if isinstance(industry, dict):
-        industry = industry.get('beskrivelse') or industry.get('kode')
+        industry = (industry.get('beskrivelse') or industry.get('description')
+                    or industry.get('kode') or industry.get('code'))
     if isinstance(industry, str) and industry.strip() and industry.casefold() not in ' '.join(parts).casefold():
         parts.append('Industry: ' + industry.strip())
+    parent = claims.get('parent_company')
+    if isinstance(parent, dict):
+        parent = parent.get('name')
+    if isinstance(parent, str) and parent.strip():
+        parts.append('Parent company: ' + parent.strip())
+    emp_est = claims.get('employee_estimate')
+    if isinstance(emp_est, dict):
+        emp_est = emp_est.get('count', emp_est.get('text'))
+    if isinstance(emp_est, (int, float)) and not isinstance(emp_est, bool):
+        parts.append(f'Estimated employees: {int(emp_est):,}')
+    elif isinstance(emp_est, str) and emp_est.strip():
+        parts.append('Estimated employees: ' + emp_est.strip())
+    funding_items = [claim['value'] for claim in result.get('claims', []) if claim['field'] == 'funding' and isinstance(claim.get('value'), dict)]
+    if funding_items:
+        latest_round = funding_items[0]
+        rnd = latest_round.get('round') or 'Funding'
+        amt = latest_round.get('amount')
+        cur = latest_round.get('currency') or ''
+        if isinstance(amt, (int, float)):
+            parts.append(f'Funding: {rnd} ({amt:,.0f} {cur})'.strip())
+        elif amt:
+            parts.append(f'Funding: {rnd} ({amt})')
+    investors = [claim['value'] for claim in result.get('claims', []) if claim['field'] == 'investors']
+    if investors:
+        flat = []
+        for entry in investors:
+            if isinstance(entry, list):
+                flat.extend(str(x.get('name') if isinstance(x, dict) else x) for x in entry)
+            elif isinstance(entry, dict) and entry.get('name'):
+                flat.append(str(entry['name']))
+            elif isinstance(entry, str):
+                flat.append(entry)
+        flat = list(dict.fromkeys(x.strip() for x in flat if x.strip()))
+        if flat:
+            parts.append('Investors: ' + ', '.join(flat[:4]))
     leaders = [claim['value'] for claim in result.get('claims', []) if claim['field'] == 'leadership' and isinstance(claim.get('value'), dict)]
     if leaders:
         parts.append('Registered leadership: ' + '; '.join(item['name'] + ' (' + item['role'] + ')' for item in leaders[:3]))

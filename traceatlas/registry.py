@@ -13,7 +13,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 def fetch(number, timeout=12):
     """Only a fixed public API host, no arbitrary URLs or redirects."""
     request = urllib.request.Request(BASE + number, headers={
-        'User-Agent': 'TraceAtlas/0.1 (company research; https://github.com/tanish19078/traceatlas)',
+        'User-Agent': 'TraceAtlas/0.7 (company intelligence; https://github.com/tanish19078/traceatlas)',
         'Accept': 'application/json',
     })
     from .network import take_request, rate_limited

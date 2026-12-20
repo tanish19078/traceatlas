@@ -153,7 +153,6 @@ class BatchTests(unittest.TestCase):
             lines = [json.loads(x) for x in (Path(folder)/'profiles.jsonl').read_text().splitlines()]
             self.assertEqual([x['organisation_number'] for x in lines], [ORG,'bad',ORG])
             self.assertEqual(report['output_count'], 3)
-            self.assertIsNone(report['official_score'])
             self.assertEqual(report['states']['failed'], 1)
 
     def test_exhausted_budget_still_returns_all_results(self):

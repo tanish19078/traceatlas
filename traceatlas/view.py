@@ -492,7 +492,8 @@ def _safe_source(url, evidence):
         return True
     source_class = evidence.get('source_class')
     if source_class in {
-        'verified_company_website', 'legal_news_report', 'legal_filing_report'
+        'verified_company_website', 'verified_web_document', 'verified_pdf_document',
+        'legal_news_report', 'legal_filing_report',
     }:
         from .web import normalize_url
 
@@ -501,11 +502,17 @@ def _safe_source(url, evidence):
         except ValueError:
             return False
     if source_class in {
-        'official_accounts', 'official_registry_roles', 'official_registry_locations'
+        'official_accounts', 'official_registry_roles', 'official_registry_locations',
+        'gleif_registry', 'sec_edgar', 'sec_edgar_facts',
+        'uk_companies_house', 'wikidata_entity',
     }:
         try:
             parsed = urlsplit(url)
-            return (parsed.scheme == 'https' and parsed.hostname == 'data.brreg.no'
+            allowed_hosts = {
+                'data.brreg.no', 'api.gleif.org', 'data.sec.gov',
+                'api.company-information.service.gov.uk', 'www.wikidata.org',
+            }
+            return (parsed.scheme == 'https' and parsed.hostname in allowed_hosts
                     and parsed.username is None and parsed.password is None
                     and parsed.port in (None, 443))
         except ValueError:
@@ -524,6 +531,9 @@ def _safe_source(url, evidence):
 
 
 def _locator(claim):
+    if claim.get('extraction_method') == 'llm_verified_span_v1':
+        page = f" · Page {claim['page_number']}" if claim.get('page_number') else ''
+        return f"Verified quote span: {claim.get('text_span', 'missing')}{page}"
     if 'json_ld_block' in claim:
         pointer = claim.get('json_pointer') or '(root)'
         return f"JSON-LD block {claim['json_ld_block']} · Pointer: {pointer}"
@@ -611,6 +621,18 @@ def _fact_value(claim):
                 return f'<a href="{escaped}" target="_blank" rel="noopener noreferrer">{html.escape(value)}</a>'
         except ValueError:
             pass
+    if claim['field'] == 'identifiers' and isinstance(value, dict) and value.get('scheme'):
+        scheme = html.escape(str(value.get('scheme')))
+        val = html.escape(str(value.get('value') or ''))
+        return f'<strong>{scheme}</strong><p><code>{val}</code></p>'
+    if claim['field'] == 'funding' and isinstance(value, dict):
+        rnd = html.escape(str(value.get('round') or 'Funding round'))
+        amt = value.get('amount')
+        shown = f'{amt:,.0f}' if isinstance(amt, (int, float)) else str(amt or 'amount unreported')
+        cur = html.escape(str(value.get('currency') or ''))
+        dt = html.escape(str(value.get('date') or ''))
+        details = ' · '.join(p for p in (f'{html.escape(shown)} {cur}'.strip(), dt) if p)
+        return f'<strong>{rnd}</strong><p>{details}</p>'
     if claim['field'] == 'leadership' and isinstance(value, dict) and value.get('name'):
         name = html.escape(str(value['name']))
         role = html.escape(str(value.get('role') or 'Role unreported'))
@@ -632,21 +654,36 @@ def _fact_value(claim):
 def _source_label(url, evidence):
     if evidence.get('synthetic'):
         return 'Synthetic fixture'
+    source_class = evidence.get('source_class')
     if url.startswith(BASE):
         return 'Brønnøysundregistrene'
-    if evidence.get('source_class') == 'verified_company_website':
+    if source_class == 'gleif_registry':
+        return 'GLEIF Global LEI Registry'
+    if source_class == 'sec_edgar':
+        return 'SEC EDGAR Submissions'
+    if source_class == 'sec_edgar_facts':
+        return 'SEC EDGAR XBRL Facts'
+    if source_class == 'uk_companies_house':
+        return 'UK Companies House'
+    if source_class == 'wikidata_entity':
+        return 'Wikidata'
+    if source_class == 'verified_company_website':
         return urlsplit(url).hostname or 'Verified company site'
-    if evidence.get('source_class') == 'official_accounts':
+    if source_class == 'verified_pdf_document':
+        return 'Verified PDF document'
+    if source_class == 'verified_web_document':
+        return urlsplit(url).hostname or 'Verified web document'
+    if source_class == 'official_accounts':
         return 'Brønnøysund annual accounts'
-    if evidence.get('source_class') == 'official_registry_roles':
+    if source_class == 'official_registry_roles':
         return 'Brønnøysund registered roles'
-    if evidence.get('source_class') == 'official_registry_locations':
+    if source_class == 'official_registry_locations':
         return 'Brønnøysund operating locations'
-    if evidence.get('source_class') == 'verified_social_page':
+    if source_class == 'verified_social_page':
         return urlsplit(url).hostname or 'Verified social profile'
-    if evidence.get('source_class') == 'legal_news_report':
+    if source_class == 'legal_news_report':
         return 'Attributed news report'
-    if evidence.get('source_class') == 'legal_filing_report':
+    if source_class == 'legal_filing_report':
         return 'Public filing'
     return 'Source record'
 
@@ -669,11 +706,17 @@ def _evidence_details(claim, evidence):
     evidence_id = esc(evidence['id'])
     retrieved = esc(evidence['retrieved_at'])
     locator = esc(_locator(claim))
+    quote_html = (
+        '<blockquote>&ldquo;' + esc(claim['evidence_quote']) + '&rdquo;</blockquote>'
+        if isinstance(claim.get('evidence_quote'), str) and claim['evidence_quote']
+        else ''
+    )
     source_label = esc(_source_label(url, evidence))
     return (
         '<details class="evidence-details"><summary><span>Evidence</span></summary>'
         '<div class="evidence-panel"><p><strong>' + source_label + '</strong></p>'
         + source + '<p>Retrieved ' + retrieved + '</p><p>' + locator + '</p>'
+        + quote_html
         + '<code>SHA-256 ' + evidence_id + '</code>' + synthetic_note + '</div></details>'
     )
 
@@ -787,6 +830,13 @@ def _company_card(result):
             + ')</summary><ul>' + ''.join(candidate_items)
             + '</ul><p>Search results are leads; only identity-verified pages support claims.</p></details>'
         )
+    agent = result.get('agent_research')
+    if agent:
+        status_lines.append(
+            '<p>AI research agent · ' + esc(str(agent.get('provider', '')) + '/' + str(agent.get('model', '')))
+            + ' · ' + str(agent.get('steps', 0)) + ' steps · '
+            + str(agent.get('claims_accepted', 0)) + '/' + str(agent.get('claims_submitted', 0)) + ' claims verified</p>'
+        )
     if result['errors']:
         status_lines.append('<p>Errors · ' + esc(', '.join(result['errors'])) + '</p>')
     status_section = (
@@ -809,7 +859,7 @@ def _company_card(result):
         '<div class="card-header"><div class="card-title-row">'
         '<div class="company-mark" aria-hidden="true">' + esc(initials) + '</div>'
         '<div><h3 class="company-name">' + company_name + '</h3>'
-        '<p class="company-number">ORG. NO. ' + esc(result['organisation_number']) + '</p>'
+        '<p class="company-number">' + esc(result.get('entity_id', result['organisation_number'])) + '</p>'
         '<span class="company-state">' + state + '</span>' + badge + '</div>'
         '<button class="compare-toggle" type="button" aria-pressed="false">'
         '<span class="toggle-mark" aria-hidden="true">+</span>'
@@ -853,7 +903,7 @@ def render(results, target):
     page = (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
-        '<meta name="description" content="Find Norwegian companies, compare profiles, and inspect the source behind every fact.">'
+        '<meta name="description" content="Global company intelligence backed by auditable snapshots, official registries, and verified source quotes.">'
         '<meta name="theme-color" content="#071c2d">'
         '<title>TraceAtlas · Company research with sources</title><style>' + STYLE + '</style></head>'
         '<body><header class="masthead"><nav class="topbar" aria-label="Main navigation">'
@@ -886,7 +936,7 @@ def render(results, target):
         '<circle cx="8.8" cy="8.8" r="5.8" stroke="currentColor" stroke-width="1.6"/>'
         '<path d="m13 13 4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>'
         '<div class="search-fields"><label for="company-search">Search profiles</label>'
-        '<input id="company-search" type="search" placeholder="Try Bergen or 900000006" autocomplete="off" aria-controls="company-list"></div>'
+        '<input id="company-search" type="search" placeholder="Try a company name, domain, country, or ID" autocomplete="off" aria-controls="company-list"></div>'
         '<span class="search-shortcut" aria-hidden="true">/</span></div>'
         '<section class="compare-panel" aria-label="Company comparison"><div class="compare-copy">'
         '<strong>Compare companies</strong><p id="compare-status" aria-live="polite">Pick two profiles to review facts and sources side by side.</p>'

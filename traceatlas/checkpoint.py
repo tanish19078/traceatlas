@@ -36,7 +36,7 @@ def output_lock(root):
         stream.close()
 
 
-def prepare(root, numbers, fixture_dir, allowed_domains, resume, legal_sources=None, bulk_sha256=None, discover_websites=False, search_websites=False):
+def prepare(root, numbers, fixture_dir, allowed_domains, resume, legal_sources=None, bulk_sha256=None, discover_websites=False, search_websites=False, extra_config=None):
     fixtures = {}
     if fixture_dir:
         for number in sorted(set(numbers)):
@@ -48,6 +48,8 @@ def prepare(root, numbers, fixture_dir, allowed_domains, resume, legal_sources=N
         'legal_sources_sha256': digest(canonical(legal_sources or {}).encode()),
         'fixture_sha256': fixtures, 'allowed_domains': sorted(set(allowed_domains or [])),
         'discover_websites': bool(discover_websites), 'search_websites': bool(search_websites)}
+    if extra_config:
+        expected.update(extra_config)
     manifest = Path(root) / 'run.json'
     journal = Path(root) / 'completion.jsonl'
     if not resume:
@@ -69,7 +71,8 @@ def prepare(root, numbers, fixture_dir, allowed_domains, resume, legal_sources=N
         try:
             row = json.loads(line)
             index = row['input_index']
-            if type(index) is not int or not 0 <= index < len(numbers) or row['organisation_number'] != numbers[index] or row['source_mode'] != expected['mode']:
+            row_id = row.get('entity_id', row['organisation_number'])
+            if type(index) is not int or not 0 <= index < len(numbers) or (row_id != numbers[index] and row['organisation_number'] != numbers[index]) or row['source_mode'] != expected['mode']:
                 raise ValueError('checkpoint_input_mismatch')
             validate_result(row, Path(root))
         except (KeyError, ValueError, TypeError, OSError) as exc:

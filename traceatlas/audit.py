@@ -17,7 +17,9 @@ def validate_result(result, root, historical=False):
     checked = 0
     require(isinstance(result, dict), 'result must be an object')
     require(result['state'] in STATES, 'invalid availability state')
+    entity_id = result.get('entity_id', result['organisation_number'])
     require(isinstance(result['organisation_number'], str), 'invalid organisation number type')
+    require(isinstance(entity_id, str) and bool(entity_id), 'invalid entity id type')
     require(isinstance(result['claims'], list) and isinstance(result['evidence'], list), 'invalid evidence containers')
     evidence = {item['id']: item for item in result['evidence']}
     require(len(evidence) == len(result['evidence']), 'duplicate evidence ids')
@@ -26,22 +28,56 @@ def validate_result(result, root, historical=False):
     if not historical and result['state'] != 'available':
         require(not result['claims'], 'non-available result has current claims')
     if not historical and result['state'] == 'available':
-        require(result['legal_identity']['organisation_number'] == result['organisation_number'], 'identity mismatch')
         require(result['claims'], 'available result without claims')
-        require(valid_org(result['organisation_number']), 'invalid available organisation number')
-        require(any(claim['field'] == 'legal_name' and evidence[claim['evidence_id']]['source_class'] == 'official_registry' for claim in result['claims']), 'official identity anchor missing')
+        uses_brreg = any(
+            evidence[claim['evidence_id']]['source_class'] == 'official_registry'
+            for claim in result['claims']
+            if claim['evidence_id'] in evidence
+        )
+        if uses_brreg:
+            require(result['legal_identity']['organisation_number'] == result['organisation_number'], 'identity mismatch')
+            require(valid_org(result['organisation_number']), 'invalid available organisation number')
+            require(any(claim['field'] == 'legal_name' and evidence[claim['evidence_id']]['source_class'] == 'official_registry' for claim in result['claims']), 'official identity anchor missing')
+        else:
+            primary_classes = (
+                'official_registry', 'gleif_registry', 'sec_edgar',
+                'uk_companies_house', 'wikidata_entity',
+                'verified_company_website', 'verified_web_document', 'verified_pdf_document',
+            )
+            require(
+                any(
+                    claim['field'] in ('legal_name', 'website_identity')
+                    and evidence[claim['evidence_id']]['source_class'] in primary_classes
+                    for claim in result['claims']
+                ),
+                'primary identity anchor missing',
+            )
+    known_classes = (
+        'official_registry', 'official_accounts', 'official_registry_roles',
+        'official_registry_locations', 'verified_company_website', 'verified_social_page',
+        'legal_news_report', 'legal_filing_report',
+        'gleif_registry', 'sec_edgar', 'sec_edgar_facts',
+        'uk_companies_house', 'wikidata_entity',
+        'verified_web_document', 'verified_pdf_document',
+    )
+    json_classes = (
+        'official_registry', 'official_accounts', 'official_registry_roles',
+        'official_registry_locations', 'gleif_registry', 'sec_edgar',
+        'sec_edgar_facts', 'uk_companies_house', 'wikidata_entity',
+    )
     for claim in result['claims']:
         item = evidence[claim['evidence_id']]
         key = item['content_sha256']
         require(isinstance(key, str) and len(key) == 64 and all(c in '0123456789abcdef' for c in key), 'invalid snapshot hash')
         require(item['id'] == key, 'evidence id/hash mismatch')
         source_class = item['source_class']
-        require(source_class in ('official_registry', 'official_accounts', 'official_registry_roles', 'official_registry_locations', 'verified_company_website', 'verified_social_page', 'legal_news_report', 'legal_filing_report'), 'unknown source class')
-        suffix = '.json' if source_class in ('official_registry', 'official_accounts', 'official_registry_roles', 'official_registry_locations') else '.html'
+        require(source_class in known_classes, 'unknown source class')
+        suffix = '.json' if source_class in json_classes else '.pdf' if source_class == 'verified_pdf_document' else '.html'
         require(item['snapshot_path'] == 'snapshots/' + key + suffix, 'wrong snapshot path')
         path = root / 'snapshots' / (key + suffix)
         require(not path.is_symlink(), 'snapshot symlink rejected')
-        require(path.stat().st_size <= (2_000_000 if suffix == '.json' else 1_000_000), 'snapshot size limit')
+        max_size = 35_000_000 if source_class == 'sec_edgar_facts' else 12_000_000 if source_class in ('sec_edgar', 'wikidata_entity') else 10_000_000 if suffix == '.pdf' else 2_000_000 if suffix == '.json' else 1_000_000
+        require(path.stat().st_size <= max_size, 'snapshot size limit')
         body = path.read_bytes()
         require(hashlib.sha256(body).hexdigest() == key, 'snapshot hash mismatch')
         stamp = datetime.fromisoformat(item['retrieved_at'])
@@ -97,6 +133,52 @@ def validate_result(result, root, historical=False):
                 supported = (extract_locations_v1 if version == 'brreg_subunits_v1' else extract_locations)(
                     json.loads(body), result['organisation_number'], key)
             require(claim in supported, 'unsupported registry detail claim')
+            value = claim['value']
+        elif source_class == 'gleif_registry':
+            from .registries.gleif import BASE as GLEIF_BASE, EXTRACTOR_VERSION as GLEIF_VER, extract_gleif
+            require(item['source_url'].startswith(GLEIF_BASE + '/'), 'wrong gleif source URL')
+            require(item.get('extractor_version') == GLEIF_VER, 'unknown gleif extractor')
+            supported = extract_gleif(json.loads(body), entity_id, key, expected_name=item.get('expected_name'), expected_lei=item.get('expected_lei'))
+            require(claim in supported, 'unsupported gleif claim')
+            value = claim['value']
+        elif source_class == 'sec_edgar':
+            from .registries.sec_edgar import SUBMISSIONS_BASE, SUBMISSIONS_VERSION, extract_submissions
+            require(item['source_url'].startswith(SUBMISSIONS_BASE), 'wrong sec edgar source URL')
+            require(item.get('extractor_version') == SUBMISSIONS_VERSION, 'unknown sec edgar extractor')
+            supported = extract_submissions(json.loads(body), entity_id, key, expected_cik=item.get('expected_cik'))
+            require(claim in supported, 'unsupported sec edgar claim')
+            value = claim['value']
+        elif source_class == 'sec_edgar_facts':
+            from .registries.sec_edgar import FACTS_BASE, FACTS_VERSION, extract_companyfacts
+            require(item['source_url'].startswith(FACTS_BASE), 'wrong sec edgar facts URL')
+            require(item.get('extractor_version') == FACTS_VERSION, 'unknown sec edgar facts extractor')
+            supported = extract_companyfacts(json.loads(body), entity_id, key, expected_cik=item.get('expected_cik'))
+            require(claim in supported, 'unsupported sec edgar facts claim')
+            value = claim['value']
+        elif source_class == 'uk_companies_house':
+            from .registries.companies_house import BASE as CH_BASE, EXTRACTOR_VERSION as CH_VER, extract_officers, extract_profile
+            require(item['source_url'].startswith(CH_BASE + '/company/'), 'wrong companies house URL')
+            require(item.get('extractor_version') == CH_VER, 'unknown companies house extractor')
+            if item.get('record_kind') == 'officers':
+                supported = extract_officers(json.loads(body), entity_id, key, expected_number=item['expected_number'])
+            else:
+                supported = extract_profile(json.loads(body), entity_id, key, expected_number=item.get('expected_number'))
+            require(claim in supported, 'unsupported companies house claim')
+            value = claim['value']
+        elif source_class == 'wikidata_entity':
+            from .registries.wikidata import ENTITY_BASE, EXTRACTOR_VERSION as WD_VER, extract_wikidata
+            require(item['source_url'].startswith(ENTITY_BASE), 'wrong wikidata source URL')
+            require(item.get('extractor_version') == WD_VER, 'unknown wikidata extractor')
+            supported = extract_wikidata(json.loads(body), entity_id, key, expected_qid=item.get('expected_qid'))
+            require(claim in supported, 'unsupported wikidata claim')
+            value = claim['value']
+        elif claim.get('extraction_method') == 'llm_verified_span_v1':
+            from .verifier import audit_verified_span_claim
+            from .web import normalize_url
+            require(source_class in ('verified_company_website', 'verified_web_document', 'verified_pdf_document'), 'invalid source class for verified span')
+            require(normalize_url(item['source_url']) == item['source_url'], 'unsafe document URL')
+            ok, reason = audit_verified_span_claim(claim, item, body, result)
+            require(ok, reason or 'verified_span_audit_failed')
             value = claim['value']
         elif source_class == 'verified_social_page':
             from .web import Document, normalize_url, verify_social_identity
@@ -240,7 +322,8 @@ def verify(root, expected_count=None, expected_numbers=None):
             if 'input_index' in result:
                 require(type(result['input_index']) is int and result['input_index'] == index - 1, 'wrong input order or duplicate index')
             if expected_numbers is not None:
-                require(index <= len(expected_numbers) and result['organisation_number'] == expected_numbers[index - 1], 'input/output identity mismatch')
+                row_id = result.get('entity_id', result['organisation_number'])
+                require(index <= len(expected_numbers) and (row_id == expected_numbers[index - 1] or result['organisation_number'] == expected_numbers[index - 1]), 'input/output identity mismatch')
             rows.append(result)
         except (KeyError, ValueError, TypeError, OSError, IndexError, AttributeError, RecursionError) as exc:
             errors.append({'row': index, 'error': str(exc)})
@@ -257,10 +340,10 @@ def main():
     args = parser.parse_args()
     if args.expected_count is not None and args.expected_count < 0:
         parser.error('expected-count must be nonnegative')
-    from .core import read_inputs
+    from .entity import read_queries
     try:
-        numbers = read_inputs(args.input) if args.input else None
-    except (OSError, UnicodeError):
+        numbers = [q.entity_id for q in read_queries(args.input)] if args.input else None
+    except (OSError, UnicodeError, ValueError):
         parser.error('input file must be readable UTF-8 text')
     result = verify(args.directory, args.expected_count, numbers)
     print(json.dumps(result, indent=2))

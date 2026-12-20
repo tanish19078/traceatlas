@@ -21,8 +21,13 @@ ORG_PATTERN = re.compile(
     r'\b(?:(?:organisasjonsnummer|organisasjonsnr|org\.?\s*(?:nr|nummer)\.?)\s*[:.]?\s*(?:NO\s*)?|NO\s+(?=\d{3}[ .]?\d{3}[ .]?\d{3}(?!\d)\s*MVA\b))(\d{3}[ .]?\d{3}[ .]?\d{3})(?!\d)',
     re.I,
 )
-PRIORITIES = ('nyheter', 'news', 'blogg', 'blog', 'aktuelt', 'press', 'karriere', 'careers', 'jobs', 'kontakt', 'contact', 'om-oss', 'about')
-NEWS_INDEXES = {'news', 'nyheter', 'blog', 'blogg', 'aktuelt', 'press', 'pressemeldinger', 'artikler', 'innlegg', 'presse', 'nyhetsarkiv'}
+PRIORITIES = (
+    'nyheter', 'news', 'newsroom', 'blogg', 'blog', 'aktuelt', 'press',
+    'about', 'om-oss', 'company', 'leadership', 'team', 'executives',
+    'investors', 'products', 'platform', 'pricing',
+    'karriere', 'careers', 'jobs', 'kontakt', 'contact', 'imprint', 'impressum',
+)
+NEWS_INDEXES = {'news', 'newsroom', 'nyheter', 'blog', 'blogg', 'aktuelt', 'press', 'pressemeldinger', 'artikler', 'innlegg', 'presse', 'nyhetsarkiv'}
 JOB_INDEXES = {'jobs', 'careers', 'karriere', 'jobb', 'stillinger', 'ledige-stillinger'}
 SOCIAL_HOSTS = {'facebook.com', 'instagram.com', 'linkedin.com', 'x.com', 'twitter.com', 'youtube.com'}
 _HOSTS = {}
@@ -131,7 +136,7 @@ def _get_page_with_location(url, deadline):
     try:
         path = parsed.path + ('?' + parsed.query if parsed.query else '')
         conn.request('GET', path, headers={
-            'User-Agent': USER_AGENT + '/0.6 (+https://github.com/tanish19078/traceatlas)',
+            'User-Agent': USER_AGENT + '/0.7 (+https://github.com/tanish19078/traceatlas)',
             'Accept': 'text/html,text/plain',
             'Accept-Encoding': 'gzip, identity',
             'Connection': 'close',
@@ -179,14 +184,17 @@ def get_page(url, deadline):
 class Document(HTMLParser):
     def __init__(self, body):
         super().__init__(convert_charrefs=True)
-        self.parts, self.links, self.hidden = [], [], 0
+        self.parts, self.links, self.link_items, self.hidden = [], [], [], 0
         self.json_ld, self.ld_buffer = [], None
         self.publication_dates = []
         self.site_descriptions = []
+        self.og_metadata = {}
+        self.title = ''
         self.article_publication_dates = []
         self.headings, self.heading_parts, self.heading_tag = [], [], None
         self.article_headings = []
         self.article_texts, self.article_parts, self.article_depth = [], [], 0
+        self._link_href, self._link_parts = None, []
         self.feed(body.decode('utf-8', errors='replace'))
         self.text = ' '.join(' '.join(self.parts).split())
 
@@ -204,6 +212,8 @@ class Document(HTMLParser):
             key = (attributes.get('name') or attributes.get('property') or '').casefold()
             if key in ('description', 'og:description', 'twitter:description'):
                 self.site_descriptions.append(attributes.get('content'))
+            if key in ('og:title', 'og:description', 'og:site_name') and attributes.get('content'):
+                self.og_metadata[key] = ' '.join(str(attributes['content']).split())
         if tag == 'time' and not self.hidden and self.article_depth and attributes.get('datetime'):
             self.article_publication_dates.append(attributes['datetime'])
         if tag == 'script' and not self.hidden and (attributes.get('type') or '').casefold() == 'application/ld+json' and len(self.json_ld) < 100:
@@ -214,11 +224,18 @@ class Document(HTMLParser):
             href = dict(attrs).get('href')
             if href:
                 self.links.append(href)
+                self._link_href, self._link_parts = href, []
 
     def handle_endtag(self, tag):
+        if tag == 'a' and self._link_href is not None:
+            anchor = ' '.join(' '.join(self._link_parts).split())
+            self.link_items.append((self._link_href, anchor))
+            self._link_href, self._link_parts = None, []
         if tag == self.heading_tag:
             heading = ' '.join(' '.join(self.heading_parts).split())
             self.headings.append(heading)
+            if tag == 'title' and not self.title:
+                self.title = heading
             if tag == 'h1' and self.article_depth:
                 self.article_headings.append(heading)
             self.heading_tag = None
@@ -244,6 +261,8 @@ class Document(HTMLParser):
                 self.heading_parts.append(data)
             if self.article_depth:
                 self.article_parts.append(data)
+            if self._link_href is not None:
+                self._link_parts.append(data)
 
 
 def normalize_name(value):
@@ -494,25 +513,77 @@ class SiteSession:
         return body
 
 
+def verify_global_company_page(document, entity_name, domain=None, registry_id=None):
+    """Verify relevance of an international web page by normalized name, domain, or registry ID."""
+    from .entity import normalize_company_name, strip_legal_suffix
+
+    text = document.text
+    if registry_id and len(str(registry_id)) >= 6:
+        digits = re.sub(r'\D', '', str(registry_id))
+        if digits and digits in re.sub(r'\D', '', text):
+            pos = text.find(str(registry_id))
+            if pos >= 0:
+                return [pos, pos + len(str(registry_id))]
+    if entity_name:
+        expected_full = normalize_company_name(entity_name)
+        expected_core = strip_legal_suffix(entity_name)
+        for heading in document.headings + [document.og_metadata.get('og:site_name', '')]:
+            if not heading:
+                continue
+            norm_h = normalize_company_name(heading)
+            if expected_core and re.search(r'(?<!\w)' + re.escape(expected_core) + r'(?!\w)', norm_h):
+                pos = text.find(heading)
+                return [pos, pos + len(heading)] if pos >= 0 else [0, min(len(text), 80)]
+        doc_norm = normalize_company_name(text)
+        for cand in (expected_full, expected_core):
+            if cand and len(cand) >= 2 and re.search(r'(?<!\w)' + re.escape(cand) + r'(?!\w)', doc_norm):
+                m = re.search(re.escape(cand.split()[0]), text, re.I)
+                if m:
+                    return [m.start(), min(len(text), m.start() + len(cand))]
+                return [0, min(len(text), 80)]
+    if domain and text:
+        return [0, min(len(text), 80)]
+    return None
+
+
 def _website_guesses(result):
     import unicodedata
+    from .entity import strip_legal_suffix
+
     legal_name = result['legal_identity']['name']
-    words = normalize_name(legal_name).split()
-    words = [word for word in words if word not in {'as', 'asa', 'da', 'sa', 'nuf', 'ba'}]
-    address = next((claim['value'] for claim in result['claims'] if claim['field'] == 'registered_address'), {})
-    town = address.get('poststed') or address.get('kommune') if isinstance(address, dict) else ''
+    query = result.get('query') or {}
+    country = (query.get('country') or '').upper()
+    if not country:
+        # Preserve legacy Norwegian domain guesses when no global query country is specified.
+        from .models import valid_org
+        if not query or valid_org(result.get('organisation_number', '')):
+            country = 'NO'
     def slug(value):
         normalized = unicodedata.normalize('NFKD', str(value).casefold().replace('æ', 'ae').replace('ø', 'o').replace('å', 'a'))
         return ''.join(c for c in normalized if c.isascii() and c.isalnum())
-    name = slug(' '.join(words))
-    place = slug(town) if town else ''
-    hosts = ['www.' + name + '.no', name + '.no']
-    if place:
-        hosts.append(name + '-' + place + '.no')
+    if country == 'NO':
+        words = normalize_name(legal_name).split()
+        words = [word for word in words if word not in {'as', 'asa', 'da', 'sa', 'nuf', 'ba'}]
+        address = next((claim['value'] for claim in result['claims'] if claim['field'] == 'registered_address'), {})
+        town = address.get('poststed') or address.get('kommune') if isinstance(address, dict) else ''
+        name = slug(' '.join(words))
+        place = slug(town) if town else ''
+        hosts = ['www.' + name + '.no', name + '.no']
+        if place:
+            hosts.append(name + '-' + place + '.no')
+        return list(dict.fromkeys(host for host in hosts if 3 <= len(host) <= 253))[:3]
+    core = slug(strip_legal_suffix(legal_name) or legal_name)
+    tld_map = {'GB': 'co.uk', 'DE': 'de', 'FR': 'fr', 'SE': 'se', 'NL': 'nl', 'IN': 'in', 'NO': 'no'}
+    hosts = ['www.' + core + '.com', core + '.com']
+    local_tld = tld_map.get(country)
+    if local_tld:
+        hosts.append(core + '.' + local_tld)
+    else:
+        hosts.append(core + '.io')
     return list(dict.fromkeys(host for host in hosts if 3 <= len(host) <= 253))[:3]
 
 
-IDENTITY_SUBPAGES = ('kontakt', 'contact', 'om-oss', 'about', 'personvern', 'privacy')
+IDENTITY_SUBPAGES = ('kontakt', 'contact', 'om-oss', 'about', 'company', 'imprint', 'impressum', 'personvern', 'privacy')
 
 
 def _identity_subpage_links(base_url, links):

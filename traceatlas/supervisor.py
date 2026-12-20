@@ -20,7 +20,7 @@ def supervise(command, numbers, output, seconds, run_id, source_mode):
     try:
         code = process.wait(timeout=max(0.01, seconds - reserve))
         try:
-            prior_report = json.loads((Path(output)/'report.json').read_text())
+            prior_report = json.loads((Path(output)/'report.json').read_text(encoding='utf-8'))
             if prior_report.get('run_id') == run_id and datetime.fromisoformat(prior_report.get('started_at', '')) >= datetime.fromisoformat(started_at) and prior_report.get('output_count') == len(numbers) and prior_report.get('contract_validation',{}).get('passed') and (Path(output)/'envelopes.jsonl').exists():
                 return code
         except (OSError, ValueError):
@@ -42,7 +42,8 @@ def supervise(command, numbers, output, seconds, run_id, source_mode):
                         break
                     try:
                         row = json.loads(line);index = row['input_index']
-                        if type(index) is not int or not 0 <= index < len(numbers) or row['organisation_number'] != numbers[index] or row['source_mode'] != source_mode:
+                        row_id = row.get('entity_id', row.get('organisation_number'))
+                        if type(index) is not int or not 0 <= index < len(numbers) or (row_id != numbers[index] and row['organisation_number'] != numbers[index]) or row['source_mode'] != source_mode:
                             continue
                         if row.get('run',{}).get('run_id') != run_id or datetime.fromisoformat(row['run']['started_at']) < datetime.fromisoformat(started_at):
                             continue
@@ -57,7 +58,7 @@ def supervise(command, numbers, output, seconds, run_id, source_mode):
                 row = envelope(number, 'failed', 'supervisor_time_budget_exhausted' if stopped else 'worker_exited_before_complete_export')
                 row.update(input_index=index, source_mode=source_mode)
                 row['run'] = {'run_id':run_id, 'started_at':started_at, 'completed_at':now(), 'terminal_status':'failed'}
-                row['operations'] = {'requests':0, 'runtime_ms':0, 'third_party_cost_usd':0}
+                row['operations'] = {'requests':0, 'runtime_ms':0, 'llm_tokens':0, 'third_party_cost_usd':0}
             results.append(row)
         atomic_write(root/'profiles.jsonl',''.join(canonical(row)+'\n' for row in results))
         atomic_write(root/'completion.jsonl',''.join(canonical(row)+'\n' for row in results))
@@ -69,8 +70,8 @@ def supervise(command, numbers, output, seconds, run_id, source_mode):
             'requests':sum(row['operations']['requests'] for row in results),
             'request_count_scope':'lower bound from completed checkpoints; in-flight telemetry unavailable after termination',
             'search_queries':sum(row.get('search_research',{}).get('queries',0) for row in results),
-            'external_api_cost_usd':round(sum(row['operations'].get('third_party_cost_usd',0) for row in results),6),'official_score':None,
-            'external_api_cost_basis':'Brave Search current listed rate; credits and account-specific pricing are not reflected. Stopped runs count completed queries only.',
+            'external_api_cost_usd':round(sum(row['operations'].get('third_party_cost_usd',0) for row in results),6),
+            'external_api_cost_basis':'Estimated from provider listed rates (search and LLM); credits and account-specific pricing are not reflected. Stopped runs count completed queries only.',
             'limitations':['Worker was stopped before the wall-clock budget to reserve finalization time.',
                            'Filesystem operations and final export are not preemptible.',
                            'Incomplete inputs are explicit failed envelopes, not inferred empty results.']}
