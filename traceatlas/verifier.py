@@ -523,6 +523,10 @@ def audit_verified_span_claim(claim: dict, evidence_item: dict, body: bytes, res
         from .pdf import extract_pdf_text
 
         document_text, _ = extract_pdf_text(body)
+    elif source_class == 'wikipedia_article':
+        from .registries.wikidata import extract_wikipedia_text
+
+        document_text = extract_wikipedia_text(body)
     else:
         from .web import Document
 
@@ -551,7 +555,7 @@ def audit_verified_span_claim(claim: dict, evidence_item: dict, body: bytes, res
         claim.get('value'),
         exact_quote,
         source_url=source_url,
-        html_body=body if source_class != 'verified_pdf_document' else None,
+        html_body=body if source_class not in ('verified_pdf_document', 'wikipedia_article') else None,
     )
     if not ok:
         return False, reason

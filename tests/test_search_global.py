@@ -41,6 +41,29 @@ class GlobalSearchTests(unittest.TestCase):
         self.assertEqual(res.results, [])
         self.assertEqual(res.error, 'search_captcha_or_challenge')
 
+    def test_wikipedia_search_and_auto_fallback_from_ddg_challenge(self):
+        def transport(provider, _url, _headers, _data, _timeout):
+            if provider == 'duckduckgo':
+                return 202, {}, b'<html>anomaly-modal</html>'
+            if provider == 'wikipedia':
+                payload = {
+                    'query': {
+                        'search': [
+                            {'title': 'Stripe, LLC', 'snippet': 'American <b>financial</b> services company.'},
+                        ]
+                    }
+                }
+                return 200, {}, json.dumps(payload).encode()
+            raise AssertionError(provider)
+
+        clean_env = {'TAVILY_API_KEY': '', 'EXA_API_KEY': '', 'BRAVE_SEARCH_API_KEY': '', 'SEARXNG_BASE_URL': ''}
+        with patch.dict(os.environ, clean_env, clear=False):
+            res = search_web('Stripe', provider='auto', transport=transport)
+        self.assertIsNone(res.error)
+        self.assertEqual(res.provider, 'wikipedia')
+        self.assertEqual(res.results[0]['url'], 'https://en.wikipedia.org/wiki/Stripe,_LLC')
+        self.assertIn('financial services', res.results[0]['snippet'])
+
     def test_tavily_exa_and_searxng_adapters(self):
         def transport(provider, _url, _headers, _data, _timeout):
             if provider == 'searxng':

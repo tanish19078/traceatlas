@@ -201,6 +201,37 @@ class VerifierTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(err, 'evidence_quote_mismatch')
 
+    def test_wikipedia_article_extract_verify_and_audit_roundtrip(self):
+        from traceatlas.registries.wikidata import extract_wikipedia_text
+
+        wiki_body = json.dumps({
+            'query': {
+                'pages': {
+                    '12345': {
+                        'pageid': 12345,
+                        'title': 'Acme Corp',
+                        'extract': 'Acme Corp is a global software company founded in 2012.\n\nJane Smith is CEO of Acme Corp.',
+                    }
+                }
+            }
+        }).encode('utf-8')
+        text = extract_wikipedia_text(wiki_body)
+        ev_id = digest(wiki_body)
+        wiki_url = 'https://en.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&titles=Acme+Corp&format=json'
+        claim, err = verify_extracted_claim(
+            {'field': 'leadership', 'value': {'name': 'Jane Smith', 'role': 'CEO'}, 'evidence_quote': 'Jane Smith is CEO of Acme Corp.'},
+            text, wiki_url, ev_id, 'Acme Corp', 'acme.example.com', 'domain:acme.example.com',
+            'wikipedia_article', 'google/gemini-3.1-flash-lite',
+        )
+        self.assertIsNone(err)
+        ok, audit_err = audit_verified_span_claim(
+            claim,
+            {'id': ev_id, 'source_url': wiki_url, 'source_class': 'wikipedia_article', 'legal_name': 'Acme Corp', 'target_domain': 'acme.example.com'},
+            wiki_body,
+            {'entity_id': 'domain:acme.example.com', 'legal_identity': {'name': 'Acme Corp'}},
+        )
+        self.assertTrue(ok, msg=audit_err)
+
 
 if __name__ == '__main__':
     unittest.main()

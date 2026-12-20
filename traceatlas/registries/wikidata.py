@@ -157,6 +157,21 @@ def extract_wikidata(
     return claims
 
 
+def extract_wikipedia_text(body: bytes) -> str:
+    """Extract normalized plain text from a Wikimedia Action API `prop=extracts` JSON snapshot."""
+    data = json.loads(body)
+    pages = ((data.get('query') or {}).get('pages') or {}) if isinstance(data, dict) else {}
+    if not isinstance(pages, dict):
+        return ''
+    for page_id, page in pages.items():
+        if str(page_id) == '-1' or not isinstance(page, dict):
+            continue
+        extract = page.get('extract')
+        if isinstance(extract, str) and extract.strip():
+            return ' '.join(extract.split())
+    return ''
+
+
 def _extract_candidates_from_wikidata(entity: dict) -> list[dict]:
     qid = entity.get('id', '')
     claims_map = entity.get('claims') or {}
@@ -171,6 +186,15 @@ def _extract_candidates_from_wikidata(entity: dict) -> list[dict]:
                     'status': 'unverified',
                     'discovery_source': f'wikidata:{qid}',
                 })
+    enwiki = ((entity.get('sitelinks') or {}).get('enwiki') or {}).get('title')
+    if isinstance(enwiki, str) and enwiki.strip():
+        slug = quote(enwiki.strip().replace(' ', '_'), safe='():,')
+        out.append({
+            'kind': 'reference_page',
+            'value': f'https://en.wikipedia.org/wiki/{slug}',
+            'status': 'discovered',
+            'discovery_source': f'wikidata:{qid}',
+        })
     social_props = {
         'P2002': 'https://x.com/{}',
         'P2003': 'https://www.instagram.com/{}',
@@ -207,24 +231,33 @@ class WikidataConnector(RegistryConnector):
             search_term = query.name or (query.domain.split('.', 1)[0] if query.domain else '')
             if not search_term:
                 return None, []
-            url = f'{API_URL}?{urlencode({"action": "wbsearchentities", "search": search_term, "language": "en", "format": "json", "limit": 5})}'
-            try:
-                raw = fetcher(url, timeout)
-                items = (json.loads(raw) or {}).get('search') or []
-            except (urllib.error.HTTPError, OSError, ValueError, TypeError):
-                return None, []
+            candidates_terms = [search_term]
+            stripped = strip_legal_suffix(search_term)
+            if stripped and stripped != normalize_company_name(search_term):
+                candidates_terms.append(stripped)
             target_core = strip_legal_suffix(search_term)
-            for item in items:
-                if not isinstance(item, dict) or not _QID_RE.match(str(item.get('id', ''))):
+            for term in candidates_terms:
+                url = f'{API_URL}?{urlencode({"action": "wbsearchentities", "search": term, "language": "en", "format": "json", "limit": 5})}'
+                try:
+                    raw = fetcher(url, timeout)
+                    items = (json.loads(raw) or {}).get('search') or []
+                except (urllib.error.HTTPError, OSError, ValueError, TypeError):
                     continue
-                label = item.get('label', '')
-                desc = str(item.get('description', '')).casefold()
-                if strip_legal_suffix(label) == target_core or normalize_company_name(label) == normalize_company_name(search_term):
-                    # Prefer business/company descriptions early.
-                    if any(w in desc for w in ('company', 'corporation', 'bank', 'fintech', 'startup', 'enterprise', 'software', 'platform', 'business', 'airline', 'manufacturer')):
-                        qids.insert(0, item['id'])
-                    else:
-                        qids.append(item['id'])
+                for item in items:
+                    if not isinstance(item, dict) or not _QID_RE.match(str(item.get('id', ''))):
+                        continue
+                    label = item.get('label', '')
+                    desc = str(item.get('description', '')).casefold()
+                    if strip_legal_suffix(label) == target_core or normalize_company_name(label) == normalize_company_name(search_term) or strip_legal_suffix(label) == stripped:
+                        if item['id'] in qids:
+                            continue
+                        # Prefer business/company descriptions early.
+                        if any(w in desc for w in ('company', 'corporation', 'bank', 'fintech', 'startup', 'enterprise', 'software', 'platform', 'business', 'airline', 'manufacturer', 'energy', 'oil')):
+                            qids.insert(0, item['id'])
+                        else:
+                            qids.append(item['id'])
+                if qids:
+                    break
         if not qids:
             return None, []
 

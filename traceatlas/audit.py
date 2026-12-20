@@ -41,7 +41,7 @@ def validate_result(result, root, historical=False):
         else:
             primary_classes = (
                 'official_registry', 'gleif_registry', 'sec_edgar',
-                'uk_companies_house', 'wikidata_entity',
+                'uk_companies_house', 'wikidata_entity', 'wikipedia_article',
                 'verified_company_website', 'verified_web_document', 'verified_pdf_document',
             )
             require(
@@ -57,13 +57,13 @@ def validate_result(result, root, historical=False):
         'official_registry_locations', 'verified_company_website', 'verified_social_page',
         'legal_news_report', 'legal_filing_report',
         'gleif_registry', 'sec_edgar', 'sec_edgar_facts',
-        'uk_companies_house', 'wikidata_entity',
+        'uk_companies_house', 'wikidata_entity', 'wikipedia_article',
         'verified_web_document', 'verified_pdf_document',
     )
     json_classes = (
         'official_registry', 'official_accounts', 'official_registry_roles',
         'official_registry_locations', 'gleif_registry', 'sec_edgar',
-        'sec_edgar_facts', 'uk_companies_house', 'wikidata_entity',
+        'sec_edgar_facts', 'uk_companies_house', 'wikidata_entity', 'wikipedia_article',
     )
     for claim in result['claims']:
         item = evidence[claim['evidence_id']]
@@ -175,8 +175,11 @@ def validate_result(result, root, historical=False):
         elif claim.get('extraction_method') == 'llm_verified_span_v1':
             from .verifier import audit_verified_span_claim
             from .web import normalize_url
-            require(source_class in ('verified_company_website', 'verified_web_document', 'verified_pdf_document'), 'invalid source class for verified span')
-            require(normalize_url(item['source_url']) == item['source_url'], 'unsafe document URL')
+            require(source_class in ('verified_company_website', 'verified_web_document', 'verified_pdf_document', 'wikipedia_article'), 'invalid source class for verified span')
+            if source_class == 'wikipedia_article':
+                require(item['source_url'].startswith('https://en.wikipedia.org/w/api.php?'), 'wrong wikipedia api URL')
+            else:
+                require(normalize_url(item['source_url']) == item['source_url'], 'unsafe document URL')
             ok, reason = audit_verified_span_claim(claim, item, body, result)
             require(ok, reason or 'verified_span_audit_failed')
             value = claim['value']

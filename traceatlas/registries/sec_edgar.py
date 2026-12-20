@@ -17,7 +17,7 @@ SOURCE_CLASS = 'sec_edgar'
 FACTS_SOURCE_CLASS = 'sec_edgar_facts'
 SUBMISSIONS_VERSION = 'sec_edgar_submissions_v1'
 FACTS_VERSION = 'sec_edgar_facts_v1'
-SEC_HEADERS = {'User-Agent': 'TraceAtlas/0.7 (tanish19078@users.noreply.github.com; https://github.com/tanish19078/traceatlas)'}
+SEC_HEADERS = {'User-Agent': 'TraceAtlas Research research@traceatlas.org'}
 
 # Priority-ordered US-GAAP concepts per standardized financial metric.
 GAAP_CONCEPTS: dict[str, tuple[str, ...]] = {

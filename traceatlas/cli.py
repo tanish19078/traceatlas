@@ -33,7 +33,7 @@ def main(argv=None):
     parser.add_argument('--llm-provider', default='auto', help='LLM provider: auto, openai, anthropic, gemini, openrouter, ollama, openai_compatible, none')
     parser.add_argument('--llm-model', help='Explicit LLM model identifier')
     parser.add_argument('--search-provider', default='auto', help='Search backend: auto, duckduckgo, searxng, brave, tavily, exa, none')
-    parser.add_argument('--max-steps', type=int, default=8, help='Maximum tool-calling steps per company in hybrid/auto mode')
+    parser.add_argument('--max-steps', type=int, default=10, help='Maximum tool-calling steps per company in hybrid/auto mode')
     parser.add_argument('--allow-domain', action='append', default=[], help='Reviewed public website hostname; enables opt-in website research (repeatable)')
     parser.add_argument('--discover-websites', action='store_true', help='Probe derived candidate domains when no registry website is listed; obey robots.txt')
     parser.add_argument('--search-websites', action='store_true', help='Use Brave Search API to discover website and social candidates; requires BRAVE_SEARCH_API_KEY')

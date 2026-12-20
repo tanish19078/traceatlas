@@ -504,13 +504,14 @@ def _safe_source(url, evidence):
     if source_class in {
         'official_accounts', 'official_registry_roles', 'official_registry_locations',
         'gleif_registry', 'sec_edgar', 'sec_edgar_facts',
-        'uk_companies_house', 'wikidata_entity',
+        'uk_companies_house', 'wikidata_entity', 'wikipedia_article',
     }:
         try:
             parsed = urlsplit(url)
             allowed_hosts = {
                 'data.brreg.no', 'api.gleif.org', 'data.sec.gov',
                 'api.company-information.service.gov.uk', 'www.wikidata.org',
+                'en.wikipedia.org',
             }
             return (parsed.scheme == 'https' and parsed.hostname in allowed_hosts
                     and parsed.username is None and parsed.password is None
@@ -667,6 +668,8 @@ def _source_label(url, evidence):
         return 'UK Companies House'
     if source_class == 'wikidata_entity':
         return 'Wikidata'
+    if source_class == 'wikipedia_article':
+        return 'Wikipedia (Wikimedia API)'
     if source_class == 'verified_company_website':
         return urlsplit(url).hostname or 'Verified company site'
     if source_class == 'verified_pdf_document':

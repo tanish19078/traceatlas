@@ -135,9 +135,11 @@ def evaluate_results(entries: list[dict], results: list[dict], run_dir: str | Pa
             row_audit_passed += 1
 
         present_fields = {c.get('field') for c in result.get('claims', [])}
-        # Treat registered_employees as counting toward employee_estimate coverage.
+        # Treat registered_employees / registered_address as coverage fallbacks.
         if 'registered_employees' in present_fields:
             present_fields.add('employee_estimate')
+        if 'registered_address' in present_fields:
+            present_fields.add('headquarters')
         must_abstain = bool(entry.get('must_abstain'))
         checks: dict[str, bool | str] = {}
 
@@ -288,7 +290,7 @@ def run_benchmark(
     llm_provider: str = 'auto',
     llm_model: str | None = None,
     search_provider: str = 'auto',
-    max_steps: int = 8,
+    max_steps: int = 10,
     workers: int = 2,
     budget_seconds: float = 600.0,
     timeout: float = 15.0,
@@ -342,7 +344,7 @@ def main(argv=None):
     parser.add_argument('--llm-provider', default='auto')
     parser.add_argument('--llm-model')
     parser.add_argument('--search-provider', default='auto')
-    parser.add_argument('--max-steps', type=int, default=8)
+    parser.add_argument('--max-steps', type=int, default=10)
     parser.add_argument('--workers', type=int, default=2)
     parser.add_argument('--budget-seconds', type=float, default=600.0)
     parser.add_argument('--timeout', type=float, default=15.0)

@@ -169,6 +169,37 @@ class GlobalRegistryTests(unittest.TestCase):
         self.assertTrue(any(c['field'] == 'founded_at' and c['value'] == '1976-04-01' for c in replayed))
         self.assertTrue(any(c['kind'] == 'website' and c['value'] == 'https://apple.com/' for c in out['candidates']))
 
+    def test_wikidata_suffix_stripped_fallback_and_wikipedia_sitelink(self):
+        entity_payload = {
+            'entities': {
+                'Q99999': {
+                    'id': 'Q99999',
+                    'labels': {'en': {'value': 'Wise'}},
+                    'descriptions': {'en': {'value': 'British financial technology company'}},
+                    'sitelinks': {'enwiki': {'title': 'Wise (company)'}},
+                    'claims': {
+                        'P31': [{'mainsnak': {'datavalue': {'value': {'id': 'Q4830453'}}}}],
+                        'P856': [{'mainsnak': {'datavalue': {'value': 'https://wise.com/'}}}],
+                    },
+                }
+            }
+        }
+        seen_urls = []
+
+        def fake_fetch(url, _timeout, **_kw):
+            seen_urls.append(url)
+            if 'wbsearchentities' in url:
+                if 'Wise+plc' in url:
+                    return json.dumps({'search': []}).encode()
+                return json.dumps({'search': [{'id': 'Q99999', 'label': 'Wise', 'description': 'fintech company'}]}).encode()
+            return json.dumps(entity_payload).encode()
+
+        q = parse_query({'name': 'Wise plc', 'domain': 'wise.com', 'country': 'GB'})
+        out, _ = WikidataConnector().lookup(q, fetcher=fake_fetch)
+        self.assertEqual(out['wikidata_qid'], 'Q99999')
+        self.assertTrue(any('search=wise' in u for u in seen_urls))
+        self.assertTrue(any(c['kind'] == 'reference_page' and c['value'] == 'https://en.wikipedia.org/wiki/Wise_(company)' for c in out['candidates']))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -74,7 +74,7 @@ def run_batch(
     llm_provider='auto',
     llm_model=None,
     search_provider='auto',
-    max_steps=8,
+    max_steps=10,
     max_requests_per_entity=None,
 ):
     queries = _coerce_queries(numbers)
@@ -158,7 +158,7 @@ def _run_batch(
     llm_provider='auto',
     llm_model=None,
     search_provider='auto',
-    max_steps=8,
+    max_steps=10,
     per_entity_limit=20,
 ):
     from .checkpoint import prepare
@@ -228,6 +228,22 @@ def _run_batch(
                 from .registry_extra import enrich as enrich_registry_details
 
                 snapshots.extend(enrich_registry_details(result, min(timeout, max(0.1, remaining))))
+                if mode in ('hybrid', 'auto') and result.get('legal_identity', {}).get('name'):
+                    from .registries import GleifConnector, WikidataConnector, _merge_registry_payload
+                    from .entity import EntityQuery
+
+                    enrich_q = EntityQuery(
+                        entity_id=number,
+                        raw_input=number,
+                        name=result['legal_identity']['name'],
+                        country='NO',
+                        registry='auto',
+                    )
+                    for extra_conn in (GleifConnector(), WikidataConnector()):
+                        extra_payload, extra_snaps = extra_conn.lookup(enrich_q, timeout=min(timeout, max(0.1, remaining)))
+                        if extra_payload:
+                            _merge_registry_payload(result, extra_payload)
+                            snapshots.extend(extra_snaps)
         else:
             from .registries import resolve_registries
 

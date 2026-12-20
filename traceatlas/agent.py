@@ -5,19 +5,22 @@ import http.client
 import json
 import re
 import time
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit
 
 from .entity import clean_domain
 from .llm import LLMClient, LLMError
 from .models import company_summary, digest, now
 from .network import BudgetError
 from .pdf import PdfExtractionUnavailable, extract_pdf_text, fetch_pdf, page_for_span
+from .registries.base import fetch_json
+from .registries.wikidata import extract_wikipedia_text
 from .search import search_web as run_search_web
 from .verifier import ALLOWED_FIELDS, verify_extracted_claim
 from .web import (
     AccessError,
     Document,
     SiteSession,
+    _link_priority,
     normalize_social_url,
     normalize_url,
     verify_global_company_page,
@@ -128,17 +131,21 @@ PRIORITY_FIELDS = (
 
 SYSTEM_PROMPT = """You are TraceAtlas, an evidence-verified global company intelligence agent.
 
-Core rules (strictly enforced by a deterministic auditor):
+Core rules (strictly enforced by a deterministic offline auditor):
 1. Every claim you submit MUST come from a snapshot fetched in this session via `fetch_page`.
-2. Every claim MUST include `evidence_id` and `evidence_quote` copied VERBATIM (exact substring, >= 12 chars) from the fetched text. Never paraphrase inside `evidence_quote`.
+2. Every claim MUST include `evidence_id` and `evidence_quote` copied VERBATIM (exact substring, >= 12 chars) from the fetched text. Never paraphrase or alter characters inside `evidence_quote`.
 3. Never invent, extrapolate, or guess numbers, dates, names, locations, or URLs. Missing facts stay missing.
 4. For `leadership`, use {"name": "Full Name", "role": "Title"} where both name and role appear in the quote.
-5. For `funding`, use {"round": "Series X", "amount": 100000000, "currency": "USD", "date": "2024"} with figures present in the quote.
+5. For `funding`, use {"round": "Series X", "amount": 100000000, "currency": "USD", "date": "2024"} with exact figures present in the quote.
 6. For `employee_estimate`, use an integer or {"count": N, "as_of": "..."} with the number present in the quote.
-7. Prefer primary sources: official company website (homepage, /about, /company, /team, /newsroom, /products), official registries, filings, and reputable press.
-8. Disambiguate identically named companies using country, domain, ticker, or industry.
-9. If the target company does not exist or cannot be reliably matched to any real entity, submit ZERO claims and call `finish` immediately explaining why.
-10. Batch multiple verified claims into a single `submit_claims` call once you have inspected a page, then move to the next gap or call `finish`.
+7. Prefer primary sources: official website (homepage, /about, /company, /leadership, /newsroom, /press, /products), official registries, filings, and Wikimedia reference extracts.
+
+High-recall workflow:
+1. If a company domain or official website candidate is listed, fetch the official homepage FIRST and extract `website_identity`, `company_description`, `products_services`, `industry`, and follow 1-2 high-value internal links (e.g. `/about`, `/company`, `/leadership`, `/newsroom`, `/press`).
+2. Fetch any seeded Wikipedia reference page (or call `search_web` to locate one or authoritative press). On long articles, use `read_snapshot_section` targeting: `CEO`, `founder`, `headquarters`, `employees`, `revenue`, `funding`, `investors`, `products`, `lawsuit`.
+3. Batch ALL verifiable missing priority fields (`website_identity`, `company_description`, `products_services`, `industry`, `headquarters`, `founded_at`, `leadership`, `employee_estimate`, `financials`, `funding`, `investors`, `news`, `social_pages`) into `submit_claims` calls with exact verbatim quotes.
+4. If `submit_claims` rejects any claim, read the exact rejection reason and immediately resubmit a corrected verbatim quote/value (or drop it if unsupported).
+5. If the target company does not exist or cannot be reliably matched to any real entity, submit ZERO claims and call `finish` immediately explaining why.
 """
 
 
@@ -216,11 +223,12 @@ def research_company(
     llm_client: LLMClient,
     deadline: float,
     search_provider: str = 'auto',
-    max_steps: int = 8,
+    max_steps: int = 10,
     max_pages: int = 10,
     session_factory=SiteSession,
     search_fn=run_search_web,
     pdf_fetcher=fetch_pdf,
+    json_fetcher=fetch_json,
 ) -> list[tuple[bytes, str]]:
     """Run the bounded LLM research loop and return newly archived snapshot blobs."""
     blobs: list[tuple[bytes, str]] = []
@@ -325,9 +333,37 @@ def research_company(
         remaining = deadline - time.monotonic()
         if remaining <= 0.5:
             return {'error': 'deadline_exhausted'}
-        is_pdf = urlsplit(url).path.casefold().endswith('.pdf')
+        parsed_url = urlsplit(url)
+        is_wiki = parsed_url.hostname == 'en.wikipedia.org' and parsed_url.path.startswith('/wiki/')
+        is_pdf = parsed_url.path.casefold().endswith('.pdf')
+        meta_description = None
+        og_description = None
         try:
-            if is_pdf:
+            if is_wiki:
+                page_title = unquote(parsed_url.path.split('/wiki/', 1)[1]).replace('_', ' ').strip()
+                wiki_api_url = (
+                    'https://en.wikipedia.org/w/api.php?'
+                    + urlencode({
+                        'action': 'query',
+                        'prop': 'extracts',
+                        'explaintext': '1',
+                        'redirects': '1',
+                        'titles': page_title,
+                        'format': 'json',
+                    })
+                )
+                body = json_fetcher(wiki_api_url, min(15.0, max(1.0, remaining)), max_bytes=2_000_000)
+                text = extract_wikipedia_text(body)
+                if not text:
+                    raise AccessError('wikipedia_extract_empty')
+                final_url = wiki_api_url
+                pages = []
+                suffix = '.json'
+                source_class = 'wikipedia_article'
+                title = page_title
+                links_out = []
+                is_official = False
+            elif is_pdf:
                 body, final_url = pdf_fetcher(url, deadline)
                 text, pages = extract_pdf_text(body)
                 suffix = '.pdf'
@@ -358,6 +394,8 @@ def research_company(
                     raise AccessError('too_many_redirects')
                 doc = Document(body)
                 text = doc.text
+                meta_description = next((d for d in doc.site_descriptions if isinstance(d, str) and d.strip()), None)
+                og_description = doc.og_metadata.get('og:description')
                 pages = []
                 suffix = '.html'
                 entity_name = result.get('legal_identity', {}).get('name') or query.name
@@ -372,7 +410,7 @@ def research_company(
                 title = doc.headings[0] if doc.headings else ''
                 links_out = []
                 seen_links = set()
-                for href in doc.links[:60]:
+                for href in doc.links[:100]:
                     if not href or href.startswith(('mailto:', 'tel:', '#')):
                         continue
                     try:
@@ -384,8 +422,8 @@ def research_company(
                     seen_links.add(abs_url)
                     if abs_url.startswith('https://') and urlsplit(abs_url).hostname == urlsplit(final_url).hostname:
                         links_out.append(abs_url)
-                        if len(links_out) >= 16:
-                            break
+                links_out.sort(key=_link_priority)
+                links_out = links_out[:16]
         except (PdfExtractionUnavailable, AccessError, BudgetError, OSError, ValueError, http.client.HTTPException) as exc:
             err_msg = str(exc) if isinstance(exc, (PdfExtractionUnavailable, AccessError, BudgetError)) else type(exc).__name__
             telemetry['errors'].append(f'fetch:{err_msg}')
@@ -432,16 +470,21 @@ def research_company(
                             'status': 'discovered',
                             'discovery_source': 'official_site_link',
                         })
-        return {
+        out_payload = {
             'evidence_id': key,
             'url': final_url,
             'title': title,
-            'content_type': 'pdf' if is_pdf else 'html',
+            'content_type': 'wikipedia_json' if is_wiki else 'pdf' if is_pdf else 'html',
             'is_official_site': is_official,
             'text_length': len(text),
-            'text_excerpt': text[:4000],
+            'text_excerpt': text[:6500],
             'internal_links': links_out,
         }
+        if meta_description:
+            out_payload['meta_description'] = meta_description[:400]
+        if og_description and og_description != meta_description:
+            out_payload['og_description'] = og_description[:400]
+        return out_payload
 
     def handle_read_section(args: dict) -> dict:
         ev_id = str(args.get('evidence_id', '')).strip()

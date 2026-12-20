@@ -20,18 +20,25 @@ MODEL_PRICING: dict[str, tuple[float, float]] = {
     'gemini-2.5-flash': (0.30, 2.50),
     'gemini-2.5-pro': (1.25, 10.00),
     'google/gemini-2.5-flash': (0.30, 2.50),
+    'google/gemini-2.5-flash-lite': (0.10, 0.40),
     'google/gemini-2.0-flash-001': (0.10, 0.40),
+    'google/gemini-3-flash-preview': (0.50, 3.00),
+    'google/gemini-3.1-flash-lite': (0.25, 1.50),
+    'anthropic/claude-haiku-4.5': (1.00, 5.00),
+    'anthropic/claude-haiku-5.5': (0.10, 0.50),
     'anthropic/claude-3.5-haiku': (0.80, 4.00),
     'openai/gpt-4o-mini': (0.15, 0.60),
     'openai/gpt-4.1-mini': (0.40, 1.60),
     'deepseek/deepseek-chat': (0.27, 1.10),
+    'deepseek/deepseek-chat-v3.1': (0.25, 0.95),
+    'deepseek/deepseek-v3.2': (0.26, 0.38),
 }
 
 DEFAULT_MODELS: dict[str, str] = {
     'openai': 'gpt-4o-mini',
     'anthropic': 'claude-3-5-haiku-latest',
     'gemini': 'gemini-2.5-flash',
-    'openrouter': 'google/gemini-2.5-flash',
+    'openrouter': 'google/gemini-3.1-flash-lite',
     'ollama': 'llama3.2',
     'openai_compatible': 'gpt-4o-mini',
 }

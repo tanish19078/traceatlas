@@ -14,6 +14,7 @@ from .network import rate_limited, take_request
 
 ENDPOINT = 'https://api.search.brave.com/res/v1/web/search'
 DDG_ENDPOINT = 'https://html.duckduckgo.com/html/'
+WIKIPEDIA_API_ENDPOINT = 'https://en.wikipedia.org/w/api.php'
 TAVILY_ENDPOINT = 'https://api.tavily.com/search'
 EXA_ENDPOINT = 'https://api.exa.ai/search'
 MAX_RESPONSE_BYTES = 1_000_000
@@ -23,6 +24,7 @@ SOCIAL_HOSTS = {'facebook.com', 'instagram.com', 'linkedin.com', 'x.com', 'twitt
 
 _PROVIDER_COST_USD = {
     'duckduckgo': 0.0,
+    'wikipedia': 0.0,
     'searxng': 0.0,
     'brave': 0.005,
     'tavily': 0.005,
@@ -166,6 +168,49 @@ def _http_call(url: str, headers: dict[str, str], timeout: float, data: bytes | 
         return response.status, response.headers or {}, response.read(MAX_RESPONSE_BYTES + 1)
 
 
+def _search_wikipedia(query: str, max_results: int, timeout: float, transport=None) -> SearchResult:
+    """Search English Wikipedia via the official free Wikimedia Action API."""
+    params = {
+        'action': 'query',
+        'list': 'search',
+        'srsearch': query,
+        'format': 'json',
+        'srlimit': min(15, max(1, max_results)),
+    }
+    url = WIKIPEDIA_API_ENDPOINT + '?' + urllib.parse.urlencode(params)
+    headers = {'User-Agent': USER_AGENT, 'Accept': 'application/json'}
+    status, resp_headers, body = (
+        transport('wikipedia', url, headers, None, timeout)
+        if transport is not None
+        else _http_call(url, headers, timeout)
+    )
+    if status == 429:
+        rate_limited(url, resp_headers.get('Retry-After') if resp_headers else None)
+        return SearchResult(provider='wikipedia', error='search_rate_limited')
+    if status != 200:
+        return SearchResult(provider='wikipedia', error=f'search_http_{status}')
+    data = json.loads(body)
+    items = ((data.get('query') or {}).get('search') or []) if isinstance(data, dict) else []
+    out = []
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get('title'), str):
+            continue
+        title = item['title'].strip()
+        if not title:
+            continue
+        slug = urllib.parse.quote(title.replace(' ', '_'), safe='():,')
+        snippet_raw = str(item.get('snippet', ''))
+        snippet = ' '.join(re.sub(r'<[^>]+>', '', html_lib.unescape(snippet_raw)).split())
+        out.append({
+            'url': f'https://en.wikipedia.org/wiki/{slug}',
+            'title': title[:240],
+            'snippet': snippet[:400],
+        })
+        if len(out) >= max_results:
+            break
+    return SearchResult(results=out, provider='wikipedia', cost_usd=0.0)
+
+
 def search_web(
     query: str,
     provider: str = 'auto',
@@ -174,15 +219,19 @@ def search_web(
     timeout: float = 10.0,
     transport=None,
 ) -> SearchResult:
-    """Run a unified global web search across DuckDuckGo, SearXNG, Brave, Tavily, or Exa."""
+    """Run a unified global web search across DuckDuckGo, Wikipedia, SearXNG, Brave, Tavily, or Exa."""
     from .web import normalize_url
 
+    requested_auto = (provider or 'auto').strip().casefold() == 'auto'
     chosen = resolve_search_provider(provider)
     if chosen == 'none':
         return SearchResult(provider='none', error='search_disabled')
 
     cost = _PROVIDER_COST_USD.get(chosen, 0.0)
     try:
+        if chosen == 'wikipedia':
+            return _search_wikipedia(query, max_results, timeout, transport)
+
         if chosen == 'duckduckgo':
             url = DDG_ENDPOINT + '?' + urllib.parse.urlencode({'q': query})
             headers = {'User-Agent': USER_AGENT, 'Accept': 'text/html'}
@@ -192,13 +241,23 @@ def search_web(
                 status, resp_headers, body = _http_call(url, headers, timeout)
             if status == 429:
                 rate_limited(url, resp_headers.get('Retry-After') if resp_headers else None)
+                if requested_auto:
+                    fallback = _search_wikipedia(query, max_results, timeout, transport)
+                    if not fallback.error:
+                        return fallback
                 return SearchResult(provider=chosen, error='search_rate_limited')
-            if status == 202:
+            if status == 202 or b'anomaly-modal' in body or b'bots use DuckDuckGo' in body:
+                if requested_auto:
+                    fallback = _search_wikipedia(query, max_results, timeout, transport)
+                    if not fallback.error:
+                        return fallback
                 return SearchResult(provider=chosen, error='search_captcha_or_challenge')
             if status != 200:
+                if requested_auto:
+                    fallback = _search_wikipedia(query, max_results, timeout, transport)
+                    if not fallback.error:
+                        return fallback
                 return SearchResult(provider=chosen, error=f'search_http_{status}')
-            if b'anomaly-modal' in body or b'bots use DuckDuckGo' in body:
-                return SearchResult(provider=chosen, error='search_captcha_or_challenge')
             return SearchResult(results=parse_duckduckgo_html(body, max_results), provider=chosen, cost_usd=0.0)
 
         if chosen == 'searxng':
