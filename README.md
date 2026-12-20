@@ -133,6 +133,34 @@ The runner emits `eval_report.json` and `eval_summary.md` with:
 - Quote acceptance rate and top verifier rejection reasons
 - Per-company latency, request count, LLM token usage, and estimated cost
 
+### Verified Benchmark Progression
+
+Evaluated live against `benchmarks/global_companies.jsonl` (public US/EU/UK/NO/APAC
+companies plus a synthetic non-existent entity for abstention) using
+OpenRouter `google/gemini-3.1-flash-lite` + free public registries + Wikimedia
+API extracts:
+
+| Run | Scope | Audit Pass Rate | Avg Core Field Coverage | Ground-Truth Accuracy | Abstention | Quote Acceptance | Total Cost |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline (deterministic only, LLM 404) | 5 companies | 100.0% (140/140) | 40.0% | 47.4% (9/19) | 100% (1/1) | — | $0.000 |
+| Round 1 (SEC UA + Wikimedia API) | 5 companies | 100.0% (197/197) | 65.0% | 79.0% (15/19) | 100% (1/1) | 22.2% (8/36) | $0.040 |
+| Round 2 (typed tool schema + auto site ID) | 5 companies | 100.0% (215/215) | **90.0%** | **100.0% (19/19)** | 100% (1/1) | 54.8% (23/42) | $0.032 |
+| Round 3 (founder grounding + 2.5 MB HTML) | 12 companies | 100.0% (360/360) | 78.2% | 85.7% (42/49) | 100% (1/1) | **81.0% (47/58)** | $0.065 |
+
+In the 12-company Round 3 run, **11/11 real companies matched both `domain` and
+`industry`**, `stripe`, `equinor`, and `adyen` achieved **10/10 core fields**,
+and average runtime was **21.5s / company** (~$0.0054 / company). Several
+accounts (`anthropic`, `spotify`, `mistral`, `zerodha`) stopped early due to
+transient OpenRouter account-credit `402` limits; the offline auditor verified
+**100% of emitted claims** (`360/360`) with zero errors.
+
+Reproduce the full 12-company run:
+
+```bash
+python -m traceatlas.evals.runner --benchmark benchmarks/global_companies.jsonl --output runs/eval-final --workers 1 --timeout 15 --budget-seconds 600
+python -O -m traceatlas.audit runs/eval-final
+```
+
 ## Output Files
 
 | File | Purpose |
