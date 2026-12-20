@@ -230,6 +230,9 @@ class LLMClient:
             if status in (429, 500, 502, 503, 504) and attempt < self.max_retries:
                 time.sleep(min(6.0, 1.0 * (2 ** attempt)))
                 continue
+            if status == 402 and b'in-flight' in raw_body.lower() and attempt < self.max_retries:
+                time.sleep(min(8.0, 2.0 * (2 ** attempt)))
+                continue
             if status != 200:
                 detail = ''
                 try:

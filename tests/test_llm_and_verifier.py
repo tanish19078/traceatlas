@@ -243,6 +243,32 @@ class VerifierTests(unittest.TestCase):
         self.assertIsNotNone(span2)
         self.assertEqual(doc[span2[0]:span2[1]], 'founded in 2012 in Seattle, Washington.')
 
+    def test_founder_role_matches_founded_and_established(self):
+        doc = 'Acme Systems was founded in 1993 by Jensen Huang and established by Chris Malachowsky.'
+        claim, err = verify_extracted_claim(
+            {'field': 'leadership', 'value': {'name': 'Jensen Huang', 'role': 'Co-founder'}, 'evidence_quote': 'founded in 1993 by Jensen Huang'},
+            doc, 'https://acme.example.com/', 'b' * 64, 'Acme Systems', 'acme.example.com', 'domain:acme.example.com',
+            'verified_company_website', 'google/gemini-3.1-flash-lite',
+        )
+        self.assertIsNone(err)
+        self.assertEqual(claim['value']['name'], 'Jensen Huang')
+
+    def test_transient_inflight_402_is_retried(self):
+        calls = {'n': 0}
+
+        def transport(*_args):
+            calls['n'] += 1
+            if calls['n'] == 1:
+                return 402, json.dumps({'error': {'message': 'exceed available credits given your current in-flight requests'}}).encode()
+            return 200, json.dumps({'model': 'google/gemini-3.1-flash-lite', 'choices': [{'message': {'content': 'OK'}}], 'usage': {'prompt_tokens': 1, 'completion_tokens': 1}}).encode()
+
+        from unittest.mock import patch as _patch
+        client = LLMClient(LLMConfig('openrouter', 'google/gemini-3.1-flash-lite', 'k', 'https://openrouter.ai/api/v1'), transport=transport, max_retries=2)
+        with _patch('traceatlas.llm.time.sleep'):
+            resp = client.chat([{'role': 'user', 'content': 'ping'}])
+        self.assertEqual(calls['n'], 2)
+        self.assertEqual(resp.text, 'OK')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -76,7 +76,7 @@ def validate_result(result, root, historical=False):
         require(item['snapshot_path'] == 'snapshots/' + key + suffix, 'wrong snapshot path')
         path = root / 'snapshots' / (key + suffix)
         require(not path.is_symlink(), 'snapshot symlink rejected')
-        max_size = 35_000_000 if source_class == 'sec_edgar_facts' else 12_000_000 if source_class in ('sec_edgar', 'wikidata_entity') else 10_000_000 if suffix == '.pdf' else 2_000_000 if suffix == '.json' else 1_000_000
+        max_size = 35_000_000 if source_class == 'sec_edgar_facts' else 12_000_000 if source_class in ('sec_edgar', 'wikidata_entity') else 10_000_000 if suffix == '.pdf' else 2_000_000 if suffix == '.json' else 2_500_000
         require(path.stat().st_size <= max_size, 'snapshot size limit')
         body = path.read_bytes()
         require(hashlib.sha256(body).hexdigest() == key, 'snapshot hash mismatch')

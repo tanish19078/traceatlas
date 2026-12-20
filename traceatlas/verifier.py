@@ -303,12 +303,12 @@ def _check_value_grounded(field: str, value, quote: str, source_url: str = '', h
                 role_norm = normalize_company_name(role)
                 # Accept standard abbreviations (CEO/CFO/CTO/COO) or token overlap.
                 abbrevs = {
-                    'ceo': ('ceo', 'chief executive'),
+                    'ceo': ('ceo', 'chief executive', 'managing director'),
                     'cfo': ('cfo', 'chief financial'),
                     'cto': ('cto', 'chief technology'),
                     'coo': ('coo', 'chief operating'),
                     'chair': ('chair', 'chairman', 'chairwoman', 'chairperson'),
-                    'founder': ('founder', 'cofounder', 'co founder'),
+                    'founder': ('founder', 'cofounder', 'co founder', 'founded', 'co founded', 'established'),
                 }
                 role_ok = role_norm in quote_norm
                 if not role_ok:

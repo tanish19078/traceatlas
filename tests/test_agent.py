@@ -140,10 +140,12 @@ class AgentLoopTests(unittest.TestCase):
                 if self.turn == 2:
                     fetched = json.loads(messages[-1]['content'])
                     assert 'meta_description' not in fetched
+                    assert fetched.get('website_identity_auto_verified') is True
                     ev_id = fetched['evidence_id']
                     return LLMResponse('', [ToolCall('c2', 'submit_claims', {'claims': [
                         {'field': 'leadership', 'value': 'Ada Lovelace, Chief Executive Officer', 'evidence_id': ev_id, 'evidence_quote': 'Ada Lovelace serves as Chief Executive Officer.'},
                         {'field': 'founded_at', 'structured_value': {}, 'value': '2021', 'evidence_id': ev_id, 'evidence_quote': 'Orbital Labs was founded in 2021'},
+                        {'field': 'headquarters', 'structured_value': {'value': 'Austin, Texas'}, 'evidence_id': ev_id, 'evidence_quote': 'headquartered in Austin, Texas.'},
                     ]})], 100, 40, 0.0, self.config.model, self.config.provider)
                 return LLMResponse('', [ToolCall('c3', 'finish', {'notes': 'ok'})], 50, 10, 0.0, self.config.model, self.config.provider)
 
@@ -152,6 +154,7 @@ class AgentLoopTests(unittest.TestCase):
         self.assertIn('website_identity', fields)
         self.assertIn('leadership', fields)
         self.assertIn('founded_at', fields)
+        self.assertIn('headquarters', fields)
 
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -159,7 +162,7 @@ class AgentLoopTests(unittest.TestCase):
             for content, suffix in blobs:
                 atomic_write(root / 'snapshots' / (digest(content) + suffix), content)
             checked = validate_result(result, root)
-            self.assertEqual(checked, 3)
+            self.assertEqual(checked, 4)
 
 
 if __name__ == '__main__':

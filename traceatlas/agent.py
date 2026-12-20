@@ -88,7 +88,7 @@ AGENT_TOOLS = [
                         'type': 'object',
                         'properties': {
                             'field': {'type': 'string', 'enum': sorted(ALLOWED_FIELDS)},
-                            'value': {'type': 'string', 'description': 'Scalar/prose value for text, date, or URL fields.'},
+                            'value': {'type': 'string', 'description': 'REQUIRED non-empty string for prose/date/URL fields (company_description, products_services, headquarters, founded_at, industry, investors). Do NOT omit value on prose fields.'},
                             'structured_value': {
                                 'type': 'object',
                                 'description': (
@@ -163,12 +163,14 @@ Core rules (strictly enforced by a deterministic offline auditor):
 1. Every claim you submit MUST come from a snapshot fetched in this session via `fetch_page`.
 2. Every claim MUST include `evidence_id` and `evidence_quote` copied as a SINGLE CONTIGUOUS VERBATIM substring (>= 12 chars) from `text_excerpt` or `read_snapshot_section`. NO ellipses (...), NO paraphrasing, NO combining two separate sentences.
 3. Never invent, extrapolate, or guess numbers, dates, names, locations, or URLs. Missing facts stay missing.
-4. For structured fields (`leadership`, `funding`, `financials`, `news`, `legal_cases`, `identifiers`, `employee_estimate`), pass `structured_value` as a JSON object:
+4. For prose fields (`company_description`, `products_services`, `headquarters`, `founded_at`, `industry`), ALWAYS provide a non-empty `value` string (do NOT leave `value` empty or omit it).
+5. For structured fields (`leadership`, `funding`, `financials`, `news`, `legal_cases`, `identifiers`, `employee_estimate`), pass `structured_value` as a JSON object:
    - `leadership`: {"name": "Full Name", "role": "Title"} (both name and role must appear in `evidence_quote`)
-   - `funding`: {"round": "Series X", "amount": 100000000, "currency": "USD", "date": "2024"}
-   - `news`: {"headline": "...", "datePublished": "YYYY-MM-DD" or "YYYY"}
+   - `funding`: {"round": "Series X", "amount": 100000000, "currency": "USD", "date": "2024"} — omit `round` unless the exact round label (e.g. Series A, Seed) appears verbatim in `evidence_quote`.
+   - `news`: {"headline": "...", "datePublished": "YYYY-MM-DD" or "YYYY"} (include the year/date verbatim in `evidence_quote`)
    - `employee_estimate`: {"count": 12000, "as_of": "2024"}
-5. Prefer primary sources: official company website (homepage, /about, /leadership, /newsroom, /press, /products), official registries, filings, and Wikimedia reference extracts.
+6. If `fetch_page` returns `website_identity_auto_verified: true`, do NOT re-submit `website_identity` — focus on remaining missing fields.
+7. Prefer primary sources: official company website (homepage, /about, /leadership, /newsroom, /press, /products), official registries, filings, and Wikimedia reference extracts.
 
 High-recall workflow:
 1. Always fetch BOTH the official website homepage (if known) AND the seeded Wikipedia `reference_page` (or call `search_web` if no Wikipedia page is seeded).
@@ -182,10 +184,13 @@ High-recall workflow:
 _NON_HTML_LINK_RE = re.compile(r'\.(?:xml|rss|atom|json|svg|png|jpe?g|gif|webp|css|js|ico|woff2?|zip)(?:$|[?#])|/cdn-cgi/', re.I)
 
 _REJECTION_HINTS = {
-    'quote_not_found_in_snapshot': 'Copy one single contiguous verbatim substring directly from text_excerpt or read_snapshot_section (no ellipses or paraphrasing).',
+    'empty_value': 'Provide a non-empty value string for prose fields (company_description, products_services, headquarters, founded_at, industry) or a populated structured_value object for structured fields.',
+    'quote_not_found_in_snapshot': 'Copy one single contiguous verbatim substring directly from text_excerpt or read_snapshot_section (no ellipses, URLs, or paraphrasing).',
     'leadership_must_be_object': 'Pass structured_value={"name": "Full Name", "role": "Title"} with both name and role inside evidence_quote.',
     'leader_name_not_in_quote': 'Ensure every token of the leader name appears verbatim in evidence_quote.',
     'leader_role_not_in_quote': 'Include the exact title/role text from evidence_quote inside structured_value.role.',
+    'funding_round_not_in_quote': 'Omit structured_value.round unless the exact round label (e.g. Series A, Seed) appears verbatim in evidence_quote.',
+    'event_date_not_in_quote': 'Include the exact publication year or date verbatim inside evidence_quote (or omit datePublished if no date appears in the quote).',
     'website_url_not_grounded': 'Use the exact fetched official HTTPS URL (or a domain shown in evidence_quote).',
     'social_url_not_grounded': 'Use a social URL whose handle or full URL appears inside the fetched page.',
     'value_not_supported_by_quote': 'Keep prose value concise and use words directly present in evidence_quote.',
@@ -214,11 +219,18 @@ def _normalize_candidate(cand: dict) -> list[dict]:
     if not isinstance(cand, dict):
         return []
     field = cand.get('field')
+    scalar_fields = {
+        'company_description', 'products_services', 'headquarters', 'founded_at',
+        'industry', 'website_identity', 'legal_name', 'parent_company',
+    }
     raw_struct = cand.get('structured_value')
-    if isinstance(raw_struct, dict) and raw_struct:
-        value = raw_struct
+    raw_val = cand.get('value')
+    if field in scalar_fields and raw_val in (None, '') and isinstance(raw_struct, dict) and raw_struct:
+        value = raw_struct.get('value') or raw_struct.get('text') or raw_struct.get('description') or raw_struct
+    elif isinstance(raw_struct, dict) and raw_struct:
+        value = {k: v for k, v in raw_struct.items() if v not in (None, '')} if field == 'funding' else raw_struct
     else:
-        value = cand.get('value')
+        value = raw_val
     if isinstance(value, str):
         stripped = value.strip()
         if stripped.startswith(('{', '[')):
@@ -585,6 +597,7 @@ def research_company(
                 'is_official': is_official,
             }
         # Harvest verified social profile links and auto-anchor official website_identity.
+        website_auto_verified = False
         if is_official and suffix == '.html':
             page_doc = Document(body)
             for href in page_doc.links[:120]:
@@ -624,6 +637,7 @@ def research_company(
                     )
                     if id_claim is not None:
                         ensure_evidence_attached(key)
+                        website_auto_verified = True
                         if id_claim['id'] not in existing_claim_ids:
                             existing_claim_ids.add(id_claim['id'])
                             result['claims'].append(id_claim)
@@ -631,7 +645,7 @@ def research_company(
                             if result['state'] != 'available':
                                 result['state'] = 'available'
                                 result['errors'] = []
-        return {
+        out = {
             'evidence_id': key,
             'url': final_url,
             'title': title,
@@ -641,6 +655,9 @@ def research_company(
             'text_excerpt': text[:6500],
             'internal_links': links_out,
         }
+        if website_auto_verified:
+            out['website_identity_auto_verified'] = True
+        return out
 
     def handle_read_section(args: dict) -> dict:
         ev_id = str(args.get('evidence_id', '')).strip()

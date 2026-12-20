@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, parse_qsl, urlencode, urljoin, urlsplit, urlu
 from urllib.robotparser import RobotFileParser
 
 USER_AGENT = 'TraceAtlas'
-MAX_BYTES = 1_000_000
+MAX_BYTES = 2_500_000
 ORG_PATTERN = re.compile(
     r'\b(?:(?:organisasjonsnummer|organisasjonsnr|org\.?\s*(?:nr|nummer)\.?)\s*[:.]?\s*(?:NO\s*)?|NO\s+(?=\d{3}[ .]?\d{3}[ .]?\d{3}(?!\d)\s*MVA\b))(\d{3}[ .]?\d{3}[ .]?\d{3})(?!\d)',
     re.I,
