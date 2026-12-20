@@ -88,13 +88,41 @@ AGENT_TOOLS = [
                         'type': 'object',
                         'properties': {
                             'field': {'type': 'string', 'enum': sorted(ALLOWED_FIELDS)},
-                            'value': {},
+                            'value': {'type': 'string', 'description': 'Scalar/prose value for text, date, or URL fields.'},
+                            'structured_value': {
+                                'type': 'object',
+                                'description': (
+                                    'Structured JSON object for leadership ({name, role}), '
+                                    'funding ({round, amount, currency, date}), financials ({metric, amount, currency, period_end}), '
+                                    'news ({headline, datePublished}), legal_cases ({reported_text, case_reference, published_at}), '
+                                    'identifiers ({scheme, value}), or employee_estimate ({count, as_of}).'
+                                ),
+                                'properties': {
+                                    'name': {'type': 'string'},
+                                    'role': {'type': 'string'},
+                                    'round': {'type': 'string'},
+                                    'amount': {'type': 'number'},
+                                    'currency': {'type': 'string'},
+                                    'metric': {'type': 'string'},
+                                    'period_end': {'type': 'string'},
+                                    'date': {'type': 'string'},
+                                    'headline': {'type': 'string'},
+                                    'datePublished': {'type': 'string'},
+                                    'scheme': {'type': 'string'},
+                                    'value': {'type': 'string'},
+                                    'count': {'type': 'number'},
+                                    'as_of': {'type': 'string'},
+                                    'reported_text': {'type': 'string'},
+                                    'case_reference': {'type': 'string'},
+                                    'published_at': {'type': 'string'},
+                                },
+                            },
                             'evidence_id': {'type': 'string'},
                             'evidence_quote': {'type': 'string'},
                             'reporting_period': {'type': ['string', 'null']},
                             'effective_date': {'type': ['string', 'null']},
                         },
-                        'required': ['field', 'value', 'evidence_id', 'evidence_quote'],
+                        'required': ['field', 'evidence_id', 'evidence_quote'],
                     },
                 },
             },
@@ -133,20 +161,109 @@ SYSTEM_PROMPT = """You are TraceAtlas, an evidence-verified global company intel
 
 Core rules (strictly enforced by a deterministic offline auditor):
 1. Every claim you submit MUST come from a snapshot fetched in this session via `fetch_page`.
-2. Every claim MUST include `evidence_id` and `evidence_quote` copied VERBATIM (exact substring, >= 12 chars) from the fetched text. Never paraphrase or alter characters inside `evidence_quote`.
+2. Every claim MUST include `evidence_id` and `evidence_quote` copied as a SINGLE CONTIGUOUS VERBATIM substring (>= 12 chars) from `text_excerpt` or `read_snapshot_section`. NO ellipses (...), NO paraphrasing, NO combining two separate sentences.
 3. Never invent, extrapolate, or guess numbers, dates, names, locations, or URLs. Missing facts stay missing.
-4. For `leadership`, use {"name": "Full Name", "role": "Title"} where both name and role appear in the quote.
-5. For `funding`, use {"round": "Series X", "amount": 100000000, "currency": "USD", "date": "2024"} with exact figures present in the quote.
-6. For `employee_estimate`, use an integer or {"count": N, "as_of": "..."} with the number present in the quote.
-7. Prefer primary sources: official website (homepage, /about, /company, /leadership, /newsroom, /press, /products), official registries, filings, and Wikimedia reference extracts.
+4. For structured fields (`leadership`, `funding`, `financials`, `news`, `legal_cases`, `identifiers`, `employee_estimate`), pass `structured_value` as a JSON object:
+   - `leadership`: {"name": "Full Name", "role": "Title"} (both name and role must appear in `evidence_quote`)
+   - `funding`: {"round": "Series X", "amount": 100000000, "currency": "USD", "date": "2024"}
+   - `news`: {"headline": "...", "datePublished": "YYYY-MM-DD" or "YYYY"}
+   - `employee_estimate`: {"count": 12000, "as_of": "2024"}
+5. Prefer primary sources: official company website (homepage, /about, /leadership, /newsroom, /press, /products), official registries, filings, and Wikimedia reference extracts.
 
 High-recall workflow:
-1. If a company domain or official website candidate is listed, fetch the official homepage FIRST and extract `website_identity`, `company_description`, `products_services`, `industry`, and follow 1-2 high-value internal links (e.g. `/about`, `/company`, `/leadership`, `/newsroom`, `/press`).
-2. Fetch any seeded Wikipedia reference page (or call `search_web` to locate one or authoritative press). On long articles, use `read_snapshot_section` targeting: `CEO`, `founder`, `headquarters`, `employees`, `revenue`, `funding`, `investors`, `products`, `lawsuit`.
-3. Batch ALL verifiable missing priority fields (`website_identity`, `company_description`, `products_services`, `industry`, `headquarters`, `founded_at`, `leadership`, `employee_estimate`, `financials`, `funding`, `investors`, `news`, `social_pages`) into `submit_claims` calls with exact verbatim quotes.
-4. If `submit_claims` rejects any claim, read the exact rejection reason and immediately resubmit a corrected verbatim quote/value (or drop it if unsupported).
-5. If the target company does not exist or cannot be reliably matched to any real entity, submit ZERO claims and call `finish` immediately explaining why.
+1. Always fetch BOTH the official website homepage (if known) AND the seeded Wikipedia `reference_page` (or call `search_web` if no Wikipedia page is seeded).
+2. On Wikipedia articles, if `leadership`, `employee_estimate`, `funding`, `investors`, or `financials` are not in the first 6500 chars, call `read_snapshot_section(evidence_id, "CEO chief executive founder chairman")` and `read_snapshot_section(evidence_id, "employees revenue funding valuation investors")`.
+3. For `news`: if missing, fetch one `/newsroom`, `/news`, `/press`, or `/blog` link from `internal_links` OR extract 1-2 dated recent milestones from the Wikipedia History / recent events section (ensure the year/date is verbatim inside `evidence_quote`).
+4. Batch ALL verifiable missing priority fields (`website_identity`, `company_description`, `products_services`, `industry`, `headquarters`, `founded_at`, `leadership`, `employee_estimate`, `financials`, `funding`, `investors`, `news`, `social_pages`) into `submit_claims` calls.
+5. If `submit_claims` rejects any claim, read the `reason` and `hint`, fix the quote or shape immediately, and resubmit (or drop if unsupported).
+6. If the target company does not exist or cannot be reliably matched to any real entity, submit ZERO claims and call `finish` immediately explaining why.
 """
+
+_NON_HTML_LINK_RE = re.compile(r'\.(?:xml|rss|atom|json|svg|png|jpe?g|gif|webp|css|js|ico|woff2?|zip)(?:$|[?#])|/cdn-cgi/', re.I)
+
+_REJECTION_HINTS = {
+    'quote_not_found_in_snapshot': 'Copy one single contiguous verbatim substring directly from text_excerpt or read_snapshot_section (no ellipses or paraphrasing).',
+    'leadership_must_be_object': 'Pass structured_value={"name": "Full Name", "role": "Title"} with both name and role inside evidence_quote.',
+    'leader_name_not_in_quote': 'Ensure every token of the leader name appears verbatim in evidence_quote.',
+    'leader_role_not_in_quote': 'Include the exact title/role text from evidence_quote inside structured_value.role.',
+    'website_url_not_grounded': 'Use the exact fetched official HTTPS URL (or a domain shown in evidence_quote).',
+    'social_url_not_grounded': 'Use a social URL whose handle or full URL appears inside the fetched page.',
+    'value_not_supported_by_quote': 'Keep prose value concise and use words directly present in evidence_quote.',
+}
+
+
+def _split_leadership_string(raw: str) -> dict | None:
+    text = ' '.join(raw.split()).strip()
+    if not text:
+        return None
+    # "Name (Role)"
+    m = re.match(r'^(.+?)\s*\(([^()]{2,80})\)\s*$', text)
+    if m:
+        return {'name': m.group(1).strip(), 'role': m.group(2).strip()}
+    # "Name, Role" or "Name - Role" or "Name — Role" or "Name: Role"
+    for sep in (',', ' - ', ' — ', ' – ', ':'):
+        if sep in text:
+            left, right = text.split(sep, 1)
+            if left.strip() and right.strip():
+                return {'name': left.strip(), 'role': right.strip()}
+    return {'name': text}
+
+
+def _normalize_candidate(cand: dict) -> list[dict]:
+    """Normalize tool-submitted claim shapes into canonical candidate dicts for verification."""
+    if not isinstance(cand, dict):
+        return []
+    field = cand.get('field')
+    raw_struct = cand.get('structured_value')
+    if isinstance(raw_struct, dict) and raw_struct:
+        value = raw_struct
+    else:
+        value = cand.get('value')
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.startswith(('{', '[')):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, (dict, list)):
+                    value = parsed
+            except json.JSONDecodeError:
+                pass
+
+    base = {
+        'field': field,
+        'evidence_id': cand.get('evidence_id'),
+        'evidence_quote': cand.get('evidence_quote'),
+        'reporting_period': cand.get('reporting_period'),
+        'effective_date': cand.get('effective_date'),
+    }
+
+    if field == 'leadership':
+        items = value if isinstance(value, list) else [value]
+        out = []
+        for item in items:
+            if isinstance(item, dict) and item.get('name'):
+                out.append(dict(base, value=item))
+            elif isinstance(item, str):
+                parsed_leader = _split_leadership_string(item)
+                out.append(dict(base, value=parsed_leader if parsed_leader else item))
+            else:
+                out.append(dict(base, value=item))
+        return out or [dict(base, value=value)]
+
+    if field == 'news' and isinstance(value, str) and value.strip():
+        return [dict(base, value={'headline': value.strip(), 'datePublished': cand.get('effective_date')})]
+
+    if field == 'investors' and isinstance(value, str) and ',' in value:
+        parts = [p.strip() for p in value.split(',') if p.strip()]
+        if parts:
+            return [dict(base, value=parts)]
+
+    if field == 'employee_estimate' and isinstance(value, str):
+        cleaned = value.strip().replace(',', '').replace(' ', '')
+        if re.fullmatch(r'\d{1,8}', cleaned):
+            return [dict(base, value=int(cleaned))]
+
+    return [dict(base, value=value)]
 
 
 def _is_same_company_domain(url: str, domain: str | None) -> bool:
@@ -195,10 +312,22 @@ def _seed_prompt(query, result: dict) -> str:
     identity = result.get('legal_identity', {})
     existing_fields = sorted({c['field'] for c in result.get('claims', [])})
     missing = _missing_fields_summary(result)
+    raw_cands = [c for c in result.get('candidates', []) if isinstance(c, dict) and c.get('value')]
+    # Keep high-signal sources visible so SEC filings never crowd out Wikipedia or official websites.
+    selected: list[dict] = []
+    seen_vals: set[str] = set()
+    for kind, limit in (('website', 2), ('reference_page', 2), ('social_page', 2), ('sec_filing', 2)):
+        count = 0
+        for cand in raw_cands:
+            if cand.get('kind') == kind and cand['value'] not in seen_vals:
+                selected.append(cand)
+                seen_vals.add(cand['value'])
+                count += 1
+                if count >= limit:
+                    break
     candidates = [
         f"- {c.get('kind')}: {c.get('value')} ({c.get('discovery_source', 'seed')})"
-        for c in result.get('candidates', [])[:8]
-        if isinstance(c, dict) and c.get('value')
+        for c in selected
     ]
     lines = [
         f'Target company query: {query.raw_input}',
@@ -243,6 +372,7 @@ def research_company(
         'claims_accepted': 0,
         'claims_rejected': 0,
         'rejection_reasons': {},
+        'sample_rejections': [],
         'prompt_tokens': 0,
         'completion_tokens': 0,
         'llm_cost_usd': 0.0,
@@ -268,10 +398,13 @@ def research_company(
                 if target_domain:
                     break
 
-    def record_rejection(reason: str):
+    def record_rejection(reason: str, field: str | None = None, quote: object = None):
         telemetry['claims_rejected'] += 1
         reasons = telemetry['rejection_reasons']
         reasons[reason] = reasons.get(reason, 0) + 1
+        if len(telemetry['sample_rejections']) < 5:
+            preview = str(quote)[:120] if isinstance(quote, str) else ''
+            telemetry['sample_rejections'].append({'field': field, 'reason': reason, 'quote_preview': preview})
 
     def ensure_evidence_attached(ev_id: str):
         meta = fetched[ev_id]
@@ -336,8 +469,6 @@ def research_company(
         parsed_url = urlsplit(url)
         is_wiki = parsed_url.hostname == 'en.wikipedia.org' and parsed_url.path.startswith('/wiki/')
         is_pdf = parsed_url.path.casefold().endswith('.pdf')
-        meta_description = None
-        og_description = None
         try:
             if is_wiki:
                 page_title = unquote(parsed_url.path.split('/wiki/', 1)[1]).replace('_', ' ').strip()
@@ -394,8 +525,6 @@ def research_company(
                     raise AccessError('too_many_redirects')
                 doc = Document(body)
                 text = doc.text
-                meta_description = next((d for d in doc.site_descriptions if isinstance(d, str) and d.strip()), None)
-                og_description = doc.og_metadata.get('og:description')
                 pages = []
                 suffix = '.html'
                 entity_name = result.get('legal_identity', {}).get('name') or query.name
@@ -417,7 +546,7 @@ def research_company(
                         abs_url = normalize_url(urljoin(final_url, href))
                     except ValueError:
                         continue
-                    if abs_url in seen_links:
+                    if abs_url in seen_links or _NON_HTML_LINK_RE.search(abs_url):
                         continue
                     seen_links.add(abs_url)
                     if abs_url.startswith('https://') and urlsplit(abs_url).hostname == urlsplit(final_url).hostname:
@@ -455,9 +584,10 @@ def research_company(
                 'evidence': ev,
                 'is_official': is_official,
             }
-        # Harvest verified social profile links from official site pages.
+        # Harvest verified social profile links and auto-anchor official website_identity.
         if is_official and suffix == '.html':
-            for href in Document(body).links[:120]:
+            page_doc = Document(body)
+            for href in page_doc.links[:120]:
                 try:
                     social = normalize_social_url(urljoin(final_url, href))
                 except ValueError:
@@ -470,7 +600,38 @@ def research_company(
                             'status': 'discovered',
                             'discovery_source': 'official_site_link',
                         })
-        out_payload = {
+            if not any(c.get('field') == 'website_identity' for c in result.get('claims', [])) and len(text) >= 20:
+                entity_name = result.get('legal_identity', {}).get('name') or query.name
+                proof = verify_global_company_page(page_doc, entity_name, domain=target_domain, registry_id=query.registry_id)
+                if proof is not None:
+                    sp_start = max(0, proof[0] - 40)
+                    sp_end = min(len(text), max(proof[1] + 80, sp_start + 60))
+                else:
+                    sp_start, sp_end = 0, min(len(text), 160)
+                snippet = text[sp_start:sp_end].strip()
+                if len(snippet) >= 12:
+                    id_claim, id_err = verify_extracted_claim(
+                        candidate={'field': 'website_identity', 'value': final_url, 'evidence_quote': snippet},
+                        document_text=text,
+                        source_url=final_url,
+                        evidence_id=key,
+                        entity_name=entity_name,
+                        domain=target_domain,
+                        entity_id=query.entity_id,
+                        source_class=source_class,
+                        model=llm_client.config.model,
+                        html_body=body,
+                    )
+                    if id_claim is not None:
+                        ensure_evidence_attached(key)
+                        if id_claim['id'] not in existing_claim_ids:
+                            existing_claim_ids.add(id_claim['id'])
+                            result['claims'].append(id_claim)
+                            result['availability']['website_identity'] = {'state': 'available'}
+                            if result['state'] != 'available':
+                                result['state'] = 'available'
+                                result['errors'] = []
+        return {
             'evidence_id': key,
             'url': final_url,
             'title': title,
@@ -480,11 +641,6 @@ def research_company(
             'text_excerpt': text[:6500],
             'internal_links': links_out,
         }
-        if meta_description:
-            out_payload['meta_description'] = meta_description[:400]
-        if og_description and og_description != meta_description:
-            out_payload['og_description'] = og_description[:400]
-        return out_payload
 
     def handle_read_section(args: dict) -> dict:
         ev_id = str(args.get('evidence_id', '')).strip()
@@ -503,53 +659,59 @@ def research_company(
         accepted = []
         rejected = []
         entity_name = result.get('legal_identity', {}).get('name') or query.name
-        for idx, cand in enumerate(candidates[:30]):
-            telemetry['claims_submitted'] += 1
-            ev_id = cand.get('evidence_id') if isinstance(cand, dict) else None
-            meta = fetched.get(ev_id) if isinstance(ev_id, str) else None
-            if not meta:
-                record_rejection('unknown_evidence_id')
-                rejected.append({'index': idx, 'field': cand.get('field') if isinstance(cand, dict) else None, 'reason': 'unknown_evidence_id'})
-                continue
-            page_no = None
-            if meta['pages'] and isinstance(cand.get('evidence_quote'), str):
-                from .verifier import anchor_quote
+        for idx, raw_cand in enumerate(candidates[:30]):
+            expanded = _normalize_candidate(raw_cand) if isinstance(raw_cand, dict) else [raw_cand]
+            for cand in expanded:
+                telemetry['claims_submitted'] += 1
+                ev_id = cand.get('evidence_id') if isinstance(cand, dict) else None
+                meta = fetched.get(ev_id) if isinstance(ev_id, str) else None
+                if not meta:
+                    record_rejection('unknown_evidence_id', cand.get('field') if isinstance(cand, dict) else None, cand.get('evidence_quote') if isinstance(cand, dict) else None)
+                    rejected.append({'index': idx, 'field': cand.get('field') if isinstance(cand, dict) else None, 'reason': 'unknown_evidence_id'})
+                    continue
+                page_no = None
+                if meta['pages'] and isinstance(cand.get('evidence_quote'), str):
+                    from .verifier import anchor_quote
 
-                sp = anchor_quote(cand['evidence_quote'], meta['text'])
-                if sp:
-                    page_no = page_for_span(meta['pages'], sp[0])
-            claim, reason = verify_extracted_claim(
-                candidate=cand,
-                document_text=meta['text'],
-                source_url=meta['url'],
-                evidence_id=meta['id'],
-                entity_name=entity_name,
-                domain=target_domain,
-                entity_id=query.entity_id,
-                source_class=meta['evidence']['source_class'],
-                model=llm_client.config.model,
-                page_number=page_no,
-                html_body=meta['body'] if meta['suffix'] == '.html' else None,
-            )
-            if claim is None:
-                record_rejection(reason or 'rejected')
-                rejected.append({'index': idx, 'field': cand.get('field'), 'reason': reason})
-                continue
-            ensure_evidence_attached(meta['id'])
-            if claim['id'] not in existing_claim_ids:
-                existing_claim_ids.add(claim['id'])
-                result['claims'].append(claim)
-                result['availability'][claim['field']] = {'state': 'available'}
-                if claim['field'] == 'legal_name' and not result['legal_identity'].get('name'):
-                    result['legal_identity']['name'] = claim['value']
-                    entity_name = claim['value']
-                if claim['field'] == 'website_identity' and not target_domain:
-                    target_domain = clean_domain(str(claim['value'])) or clean_domain(meta['url'])
-                if result['state'] != 'available':
-                    result['state'] = 'available'
-                    result['errors'] = []
-            telemetry['claims_accepted'] += 1
-            accepted.append({'index': idx, 'field': claim['field'], 'subject': claim['subject']})
+                    sp = anchor_quote(cand['evidence_quote'], meta['text'])
+                    if sp:
+                        page_no = page_for_span(meta['pages'], sp[0])
+                claim, reason = verify_extracted_claim(
+                    candidate=cand,
+                    document_text=meta['text'],
+                    source_url=meta['url'],
+                    evidence_id=meta['id'],
+                    entity_name=entity_name,
+                    domain=target_domain,
+                    entity_id=query.entity_id,
+                    source_class=meta['evidence']['source_class'],
+                    model=llm_client.config.model,
+                    page_number=page_no,
+                    html_body=meta['body'] if meta['suffix'] == '.html' else None,
+                )
+                if claim is None:
+                    reason_key = reason or 'rejected'
+                    record_rejection(reason_key, cand.get('field'), cand.get('evidence_quote'))
+                    rej_entry = {'index': idx, 'field': cand.get('field'), 'reason': reason_key}
+                    if reason_key in _REJECTION_HINTS:
+                        rej_entry['hint'] = _REJECTION_HINTS[reason_key]
+                    rejected.append(rej_entry)
+                    continue
+                ensure_evidence_attached(meta['id'])
+                if claim['id'] not in existing_claim_ids:
+                    existing_claim_ids.add(claim['id'])
+                    result['claims'].append(claim)
+                    result['availability'][claim['field']] = {'state': 'available'}
+                    if claim['field'] == 'legal_name' and not result['legal_identity'].get('name'):
+                        result['legal_identity']['name'] = claim['value']
+                        entity_name = claim['value']
+                    if claim['field'] == 'website_identity' and not target_domain:
+                        target_domain = clean_domain(str(claim['value'])) or clean_domain(meta['url'])
+                    if result['state'] != 'available':
+                        result['state'] = 'available'
+                        result['errors'] = []
+                telemetry['claims_accepted'] += 1
+                accepted.append({'index': idx, 'field': claim['field'], 'subject': claim['subject']})
         return {'accepted': accepted, 'rejected': rejected}
 
     messages: list[dict] = [

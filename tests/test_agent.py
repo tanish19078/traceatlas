@@ -111,6 +111,56 @@ class AgentLoopTests(unittest.TestCase):
         self.assertEqual(result['claims'], [])
         self.assertEqual(result['state'], 'not_available')
 
+    def test_round2_structured_value_leadership_coercion_auto_website_and_seed_priority(self):
+        from traceatlas.agent import _seed_prompt
+
+        q = parse_query({'name': 'Orbital Labs', 'domain': 'orbitallabs.example', 'country': 'US'})
+        result = envelope(q.entity_id, state='not_available', query=q.to_dict())
+        result['source_mode'] = 'live'
+        result['legal_identity'] = {'name': 'Orbital Labs', 'organisation_number': q.entity_id, 'entity_id': q.entity_id}
+        result['candidates'] = [
+            {'kind': 'website', 'value': 'https://orbitallabs.example/', 'discovery_source': 'user_query'},
+            *[{'kind': 'sec_filing', 'value': f'https://www.sec.gov/Archives/edgar/f{i}.htm', 'discovery_source': 'sec_edgar'} for i in range(6)],
+            {'kind': 'reference_page', 'value': 'https://en.wikipedia.org/wiki/Orbital_Labs', 'discovery_source': 'wikidata:Q1'},
+        ]
+        prompt = _seed_prompt(q, result)
+        self.assertIn('https://en.wikipedia.org/wiki/Orbital_Labs', prompt)
+        self.assertIn('https://orbitallabs.example/', prompt)
+
+        class CoercionLLM:
+            config = LLMConfig('openrouter', 'google/gemini-3.1-flash-lite', 'k', 'https://openrouter.ai/api/v1')
+
+            def __init__(self):
+                self.turn = 0
+
+            def chat(self, messages, **_kw):
+                self.turn += 1
+                if self.turn == 1:
+                    return LLMResponse('', [ToolCall('c1', 'fetch_page', {'url': 'https://orbitallabs.example/'})], 100, 20, 0.0, self.config.model, self.config.provider)
+                if self.turn == 2:
+                    fetched = json.loads(messages[-1]['content'])
+                    assert 'meta_description' not in fetched
+                    ev_id = fetched['evidence_id']
+                    return LLMResponse('', [ToolCall('c2', 'submit_claims', {'claims': [
+                        {'field': 'leadership', 'value': 'Ada Lovelace, Chief Executive Officer', 'evidence_id': ev_id, 'evidence_quote': 'Ada Lovelace serves as Chief Executive Officer.'},
+                        {'field': 'founded_at', 'structured_value': {}, 'value': '2021', 'evidence_id': ev_id, 'evidence_quote': 'Orbital Labs was founded in 2021'},
+                    ]})], 100, 40, 0.0, self.config.model, self.config.provider)
+                return LLMResponse('', [ToolCall('c3', 'finish', {'notes': 'ok'})], 50, 10, 0.0, self.config.model, self.config.provider)
+
+        blobs = research_company(q, result, CoercionLLM(), time.monotonic() + 30, session_factory=_FakeSiteSession)
+        fields = {c['field'] for c in result['claims']}
+        self.assertIn('website_identity', fields)
+        self.assertIn('leadership', fields)
+        self.assertIn('founded_at', fields)
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'snapshots').mkdir()
+            for content, suffix in blobs:
+                atomic_write(root / 'snapshots' / (digest(content) + suffix), content)
+            checked = validate_result(result, root)
+            self.assertEqual(checked, 3)
+
 
 if __name__ == '__main__':
     unittest.main()

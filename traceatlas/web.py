@@ -508,7 +508,7 @@ class SiteSession:
             raise error
         if status in (401,403,429):
             raise AccessError('source_blocked')
-        if status != 200 or 'text/html' not in mime:
+        if status != 200 or 'text/html' not in mime.casefold():
             raise AccessError('html_unavailable')
         return body
 

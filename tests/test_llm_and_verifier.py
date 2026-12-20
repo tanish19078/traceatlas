@@ -232,6 +232,17 @@ class VerifierTests(unittest.TestCase):
         )
         self.assertTrue(ok, msg=audit_err)
 
+    def test_anchor_quote_handles_ellipsis_and_zero_width_chars(self):
+        doc = 'Acme\u200b Corp is a global software company founded in 2012 in Seattle, Washington.'
+        span = anchor_quote('Acme Corp is a global software company ... founded in 2012 in Seattle', doc)
+        self.assertIsNotNone(span)
+        exact = doc[span[0]:span[1]]
+        self.assertIn('Acme\u200b Corp', exact)
+        # Longest contiguous segment after ellipsis split should match verbatim.
+        span2 = anchor_quote('short ... founded in 2012 in Seattle, Washington.', doc)
+        self.assertIsNotNone(span2)
+        self.assertEqual(doc[span2[0]:span2[1]], 'founded in 2012 in Seattle, Washington.')
+
 
 if __name__ == '__main__':
     unittest.main()

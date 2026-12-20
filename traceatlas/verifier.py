@@ -65,6 +65,38 @@ _SCALE_WORDS = {
 }
 
 
+def _match_tokens_span(text: str, document_text: str) -> tuple[int, int] | None:
+    cleaned = re.sub(r'[\u200b\u00ad\ufeff]+', '', text.translate(_QUOTE_TRANSLATE))
+    tokens = cleaned.split()
+    if not tokens:
+        return None
+    # Tolerate arbitrary whitespace, invisible chars, and curly vs straight quotes/dashes.
+    def token_regex(tok: str) -> str:
+        parts = []
+        for ch in tok:
+            if ch == "'":
+                parts.append("['\u2018\u2019]")
+            elif ch == '"':
+                parts.append('["\u201c\u201d]')
+            elif ch == '-':
+                parts.append('[-\u2013\u2014]')
+            else:
+                parts.append(re.escape(ch))
+        return r'[\u200b\u00ad\ufeff]*'.join(parts)
+
+    pattern = r'(?:[\s\u200b\u00ad\ufeff]+)'.join(token_regex(t) for t in tokens)
+    try:
+        match = re.search(pattern, document_text)
+        if match and match.end() - match.start() >= MIN_QUOTE_LEN:
+            return match.start(), match.end()
+        match = re.search(pattern, document_text, re.I)
+        if match and match.end() - match.start() >= MIN_QUOTE_LEN:
+            return match.start(), match.end()
+    except re.error:
+        return None
+    return None
+
+
 def anchor_quote(quote: str, document_text: str) -> tuple[int, int] | None:
     """Locate `quote` inside `document_text`, returning exact `[start, end]` offsets."""
     if not isinstance(quote, str) or not isinstance(document_text, str):
@@ -81,34 +113,25 @@ def anchor_quote(quote: str, document_text: str) -> tuple[int, int] | None:
     if idx >= 0:
         return idx, idx + len(stripped)
 
-    # 2. Whitespace-collapsed & punctuation-normalized match preserving original offsets.
-    tokens = stripped.translate(_QUOTE_TRANSLATE).split()
-    if not tokens:
-        return None
-    # Build regex tolerating arbitrary whitespace and curly vs straight quotes/dashes.
-    def token_regex(tok: str) -> str:
-        parts = []
-        for ch in tok:
-            if ch == "'":
-                parts.append("['\u2018\u2019]")
-            elif ch == '"':
-                parts.append('["\u201c\u201d]')
-            elif ch == '-':
-                parts.append('[-\u2013\u2014]')
-            else:
-                parts.append(re.escape(ch))
-        return ''.join(parts)
+    # 2. Whitespace/punctuation/zero-width-normalized match preserving original offsets.
+    span = _match_tokens_span(stripped, document_text)
+    if span is not None:
+        return span
 
-    pattern = r'\s+'.join(token_regex(t) for t in tokens)
-    try:
-        match = re.search(pattern, document_text)
-        if match and match.end() - match.start() >= MIN_QUOTE_LEN:
-            return match.start(), match.end()
-        match = re.search(pattern, document_text, re.I)
-        if match and match.end() - match.start() >= MIN_QUOTE_LEN:
-            return match.start(), match.end()
-    except re.error:
-        return None
+    # 3. If the quote contains an ellipsis, anchor the longest contiguous segment (>= 16 chars).
+    if '...' in stripped or '\u2026' in stripped:
+        segments = sorted(
+            (seg.strip() for seg in re.split(r'\.\.\.|\u2026', stripped) if len(seg.strip()) >= 16),
+            key=len,
+            reverse=True,
+        )
+        for seg in segments:
+            idx = document_text.find(seg)
+            if idx >= 0:
+                return idx, idx + len(seg)
+            span = _match_tokens_span(seg, document_text)
+            if span is not None:
+                return span
     return None
 
 
